@@ -54,7 +54,7 @@ class Marketplace(commands.Cog):
         # Bounded discovery only in explicitly bound forums. Known sources are reconciled too.
         remaining = 100
         for guild in self.bot.guilds:
-            for forum in guild.forums:
+            for forum in (c for c in guild.channels if isinstance(c, nextcord.ForumChannel)):
                 if not await self.sync.binding(guild.id, forum.id):
                     continue
                 for thread in forum.threads:
@@ -237,8 +237,9 @@ class Marketplace(commands.Cog):
         title: str,
         price: str,
         category: str,
-        description: str = '',
+        # Discord rejects the whole /marketplace command when a required option follows an optional one.
         currency: str = nextcord.SlashOption(choices=['USD', 'AED', 'INR']),
+        description: str = '',
         public: bool = False,
         image: nextcord.Attachment | None = None,
     ):
