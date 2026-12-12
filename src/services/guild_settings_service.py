@@ -35,10 +35,10 @@ class GuildSettings:
     warn_ban_threshold: int = 5
     honeypot_cooldown_seconds: int = 60
     welcome_message_template: str = 'Welcome {user} to {server}!'
-    bump_reminder_enabled: bool = False
+    bump_reminder_enabled: bool = True
     welcome_card_enabled: bool = True
     inactivity_dm_enabled: bool = False
-    presence_tracking_enabled: bool = False
+    presence_tracking_enabled: bool = True
     inactivity_alerts_enabled: bool = True
     created_at: object | None = None
     updated_at: object | None = None
@@ -58,6 +58,11 @@ _OPTIONAL_ID_FIELDS = (
 )
 
 
+def _on_unless_off(value) -> bool:
+    """Features are on by default: only an explicit stored False turns one off."""
+    return value is None or bool(value)
+
+
 def settings_from_row(row) -> GuildSettings:
     """Build typed settings from an asyncpg record or dictionary."""
     get = row.get
@@ -73,10 +78,10 @@ def settings_from_row(row) -> GuildSettings:
         warn_ban_threshold=get('warn_ban_threshold') or 5,
         honeypot_cooldown_seconds=get('honeypot_cooldown_seconds') or 60,
         welcome_message_template=get('welcome_message_template') or 'Welcome {user} to {server}!',
-        bump_reminder_enabled=bool(get('bump_reminder_enabled') or False),
+        bump_reminder_enabled=_on_unless_off(get('bump_reminder_enabled')),
         welcome_card_enabled=True if welcome_card is None else bool(welcome_card),
         inactivity_dm_enabled=bool(get('inactivity_dm_enabled') or False),
-        presence_tracking_enabled=bool(get('presence_tracking_enabled') or False),
+        presence_tracking_enabled=_on_unless_off(get('presence_tracking_enabled')),
         inactivity_alerts_enabled=get('inactivity_alerts_enabled') is not False,
         created_at=get('created_at'),
         updated_at=get('updated_at'),

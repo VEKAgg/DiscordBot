@@ -77,6 +77,12 @@ RETENTION_RULES: tuple[tuple[str, str, int], ...] = (
         'DELETE FROM inactivity_notices WHERE notified_at < NOW() - make_interval(days => $1)',
         RETENTION_INACTIVITY_NOTICE_DAYS,
     ),
+    (
+        # Only "was this post already asked about" markers; the listing itself lives in core.
+        'marketplace_consent_prompts',
+        'DELETE FROM marketplace_consent_prompts WHERE created_at < NOW() - make_interval(days => $1)',
+        RETENTION_INACTIVITY_NOTICE_DAYS,
+    ),
 )
 
 # Per-server data deleted when the bot has been gone from a server long enough. $1 = guild ID.
@@ -89,6 +95,9 @@ GUILD_PURGE_STATEMENTS: tuple[str, ...] = (
     'DELETE FROM user_activity_log WHERE guild_id = $1',
     'DELETE FROM leaderboard_snapshots WHERE guild_id = $1',
     'DELETE FROM inactivity_notices WHERE guild_id = $1',
+    'DELETE FROM guild_feature_notices WHERE guild_id = $1',
+    'DELETE FROM marketplace_consent_prompts WHERE guild_id = $1',
+    'DELETE FROM marketplace_binding_requests WHERE guild_id = $1',
     'DELETE FROM season_announcements WHERE guild_id = $1',
     'DELETE FROM server_stats_daily WHERE guild_id = $1',
     'DELETE FROM warnings WHERE guild_id = $1',

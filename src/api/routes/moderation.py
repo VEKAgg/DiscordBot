@@ -36,6 +36,8 @@ AUDIT_ACTIONS = (
     'dashboard_settings_changed',
     'dashboard_modules_changed',
     'dashboard_marketplace_changed',
+    'feature_notice_module_off',
+    'feature_notice_setting_off',
     'dashboard_warning_revoked',
     'dashboard_massunban_requested',
     'dashboard_massunban_cancelled',
@@ -131,7 +133,13 @@ def _audit_entry(row) -> dict:
     summary = details.get('reason') or details.get('field') or ''
     if details.get('job_id') is not None:
         summary = f'job #{details["job_id"]}'
-    if row['action'] in ('dashboard_settings_changed', 'dashboard_modules_changed'):
+    if row['action'] in (
+        'dashboard_settings_changed',
+        'dashboard_modules_changed',
+        'dashboard_marketplace_changed',
+        'feature_notice_module_off',
+        'feature_notice_setting_off',
+    ):
         summary = ', '.join(sorted((details.get('changes') or {}).keys()))
     return {
         'id': row['id'],

@@ -16,10 +16,10 @@ def _guild(gid, channel_id):
     return guild, channel
 
 
-async def test_daily_bump_requires_explicit_opt_in_and_channel_for_each_guild(monkeypatch):
+async def test_daily_bump_is_on_by_default_but_needs_a_channel_for_each_guild(monkeypatch):
     guilds = [_guild(i, i * 100) for i in range(1, 5)]
     settings = {
-        1: GuildSettings(1, public_commands_channel_id=100),  # off by default
+        1: GuildSettings(1, public_commands_channel_id=100, bump_reminder_enabled=False),  # turned off by an admin
         2: GuildSettings(2, bump_reminder_enabled=True),  # no config fallback
         3: GuildSettings(3, bump_reminder_enabled=True, public_commands_channel_id=300),
         4: GuildSettings(4, bump_reminder_enabled=True, public_commands_channel_id=400),
@@ -55,7 +55,7 @@ async def test_one_failed_guild_does_not_block_other_reminders(monkeypatch):
     assert send.call_args.args[0] is channel
 
 
-def test_old_rows_and_defaults_never_enable_bump():
-    assert not GuildSettings(1).bump_reminder_enabled
-    assert not settings_from_row({'guild_id': 1}).bump_reminder_enabled
-    assert settings_from_row({'guild_id': 1, 'bump_reminder_enabled': True}).bump_reminder_enabled
+def test_bump_is_on_by_default_and_an_explicit_off_sticks():
+    assert GuildSettings(1).bump_reminder_enabled
+    assert settings_from_row({'guild_id': 1}).bump_reminder_enabled
+    assert not settings_from_row({'guild_id': 1, 'bump_reminder_enabled': False}).bump_reminder_enabled

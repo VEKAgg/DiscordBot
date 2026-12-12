@@ -1,16 +1,19 @@
-"""Read-only origin-scoped ingestion diagnostics and private image delivery.
+"""Ingestion diagnostics, private image delivery and per-channel pick-up switches.
 
 Moderation belongs to core's admin API. This API cannot approve or edit a
 canonical listing, and never grants public access to imported source images.
+Channel switches are recorded here and applied to core by the bot, which owns the
+core credentials; this process never calls core.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from src.api.auth import GuildAccess, Principal, bot_in_guild, current_user, guild_access
 from src.api.discord_client import MANAGE_GUILD
@@ -102,3 +105,121 @@ async def listing_image(
     if request.headers.get('if-none-match') == etag:
         return Response(status_code=304, headers=headers)
     return Response(image.data, media_type=image.content_type, headers=headers)
+
+
+_PICKUP_TYPES = {'text': 'text', 'news': 'text', 'forum': 'forum'}
+
+
+def _decoded(value):
+    return json.loads(value) if isinstance(value, str) else value
+
+
+@router.get('/guilds/{guild_id}/marketplace/channels')
+async def pickup_channels(access: GuildAccess = guild_access(MANAGE_GUILD)) -> dict:
+    """Channels VEKA picks listings up from in this server, plus the ones it could."""
+    snapshot = _decoded(access.snapshot['channels']) or []
+    names = {str(c['id']): c for c in snapshot}
+    bindings = {
+        str(r['channel_id']): _decoded(r['body'])
+        for r in await db.fetch(
+            'SELECT channel_id, body FROM marketplace_core_bindings WHERE guild_id=$1', access.guild_id
+        )
+    }
+    requests = {
+        str(r['channel_id']): r
+        for r in await db.fetch(
+            'SELECT channel_id, body, applied_at, error, requested_at FROM marketplace_binding_requests WHERE guild_id=$1',
+            access.guild_id,
+        )
+    }
+    communities = await db.fetchval('SELECT body FROM marketplace_core_communities WHERE id')
+    communities = _decoded(communities) if communities else {'items': [], 'default': ''}
+    items = []
+    for channel_id, channel in names.items():
+        mode = _PICKUP_TYPES.get(str(channel.get('type')))
+        if mode is None:
+            continue
+        binding = bindings.get(channel_id)
+        request = requests.get(channel_id)
+        items.append(
+            {
+                'channel_id': channel_id,
+                'name': channel.get('name'),
+                'mode': mode,
+                'connected': binding is not None,
+                'enabled': bool(binding and binding.get('enabled')),
+                'public': bool(binding and binding.get('public_syndication_enabled')),
+                'publish': bool(binding and binding.get('publication_enabled')),
+                'community_id': binding.get('community_id') if binding else None,
+                'pending': bool(request and request['applied_at'] is None),
+                'error': request['error'] if request else None,
+            }
+        )
+    # Connected channels first, then by name.
+    items.sort(key=lambda i: (not i['connected'], str(i['name'] or '')))
+    return {
+        'items': items,
+        'communities': communities.get('items', []),
+        'default_community': communities.get('default', ''),
+    }
+
+
+class PickupPatch(BaseModel):
+    """Omitted = unchanged."""
+
+    model_config = ConfigDict(extra='forbid', strict=True)
+
+    enabled: bool | None = None
+    public: bool | None = None
+    publish: bool | None = None
+    community: Annotated[str, StringConstraints(pattern=r'^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$')] | None = Field(
+        default=None
+    )
+
+
+@router.put('/guilds/{guild_id}/marketplace/channels/{channel_id}')
+async def set_pickup_channel(
+    channel_id: Annotated[str, StringConstraints(pattern=r'^[1-9][0-9]{4,19}$')],
+    patch: PickupPatch,
+    access: GuildAccess = guild_access(MANAGE_GUILD, fresh=True),
+) -> dict:
+    snapshot = _decoded(access.snapshot['channels']) or []
+    channel = next((c for c in snapshot if str(c['id']) == channel_id), None)
+    mode = _PICKUP_TYPES.get(str(channel.get('type'))) if channel else None
+    if mode is None:
+        raise ApiError(422, 'invalid_channel', 'Choose a text or forum channel in this server.')
+    body = {
+        k: v
+        for k, v in {
+            'enabled': patch.enabled,
+            'public_syndication_enabled': patch.public,
+            'publication_enabled': patch.publish,
+            'community': patch.community,
+        }.items()
+        if v is not None
+    }
+    if not body:
+        raise ApiError(422, 'empty_change', 'Nothing to change.')
+    async with db.transaction() as conn:
+        await conn.execute(
+            'INSERT INTO marketplace_binding_requests (guild_id, channel_id, mode, body, requested_by) '
+            'VALUES ($1, $2, $3, $4::jsonb, $5) ON CONFLICT (guild_id, channel_id) DO UPDATE SET mode = EXCLUDED.mode, '
+            # Merge only with a change not yet sent; an applied one must not be re-sent over staff edits.
+            'body = CASE WHEN marketplace_binding_requests.applied_at IS NULL '
+            'THEN marketplace_binding_requests.body || EXCLUDED.body ELSE EXCLUDED.body END, '
+            'requested_by = EXCLUDED.requested_by, '
+            'requested_at = clock_timestamp(), applied_at = NULL, error = NULL',
+            access.guild_id,
+            int(channel_id),
+            mode,
+            json.dumps(body),
+            int(access.principal.audit_actor),
+        )
+        await conn.execute(
+            'INSERT INTO audit_logs (user_id, action, details, guild_id, severity) '
+            "VALUES ($1, 'dashboard_marketplace_changed', $2::jsonb, $3, 'info')",
+            access.principal.audit_actor,
+            json.dumps({'source': 'dashboard', 'channel_id': channel_id, 'changes': body}),
+            str(access.guild_id),
+        )
+    return {'pending': True}

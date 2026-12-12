@@ -1,0 +1,104 @@
+"""First-run notice: tell a server's admins what VEKA runs by default and how to turn it off."""
+
+from __future__ import annotations
+
+import logging
+
+import nextcord
+from nextcord.ext import commands
+
+from src.core.lifecycle import spawn
+from src.services import feature_notices
+from src.services.guild_modules_service import guild_modules_service
+from src.services.guild_settings_service import guild_settings_service
+
+logger = logging.getLogger('VEKA.notices')
+
+
+class FeatureNotices(commands.Cog):
+    """Features are on by default (owner decision 2026-12-13); this is the disclosure that goes with it."""
+
+    def __init__(self, bot):
+        self.bot = bot
+
+    async def cog_ready(self):
+        spawn(self._catch_up(), name='notices:catch-up')
+
+    async def _catch_up(self):
+        for guild in list(self.bot.guilds):
+            try:
+                await self.send_defaults(guild)
+            except Exception as exc:  # one server's failure must not stop the others
+                logger.warning('Defaults notice failed for guild %s (%s)', guild.id, type(exc).__name__)
+
+    @commands.Cog.listener()
+    async def on_guild_join(self, guild):
+        await self.send_defaults(guild)
+
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction):
+        await feature_notices.handle_off_button(interaction)
+
+    async def send_defaults(self, guild: nextcord.Guild) -> bool:
+        if await feature_notices.already_sent(guild.id, feature_notices.DEFAULTS_NOTICE):
+            return False
+        marketplace = self.bot.get_cog('Marketplace')
+        channels: list = []
+        if marketplace is not None and await guild_modules_service.enabled(guild.id, 'marketplace'):
+            await marketplace.discover(guild, announce=False)
+            for binding in await marketplace.sync.guild_bindings(guild.id):
+                channel = guild.get_channel(int(binding['channel_id']))
+                if channel is not None and binding.get('enabled') is True:
+                    channels.append(channel)
+        settings = await guild_settings_service.get_settings(guild.id)
+
+        embed = nextcord.Embed(
+            title=f'VEKA is running in {guild.name}',
+            description=(
+                'These features are on by default. Anyone with Manage Server can turn them off with the buttons '
+                'below or in the dashboard, and turn them back on later.'
+            ),
+            color=nextcord.Color.orange(),
+        )
+        off: list[tuple[str, str]] = []
+        if settings.presence_tracking_enabled:
+            embed.add_field(
+                name='Activity tracking',
+                value=(
+                    'Counts time in games, coding apps and streaming for server stats and leaderboards. '
+                    'Members can opt out themselves with /privacy optout. Music is never tracked.'
+                ),
+                inline=False,
+            )
+            off.append(('presence_tracking_enabled', 'activity tracking'))
+        if marketplace is not None and await guild_modules_service.enabled(guild.id, 'marketplace'):
+            where = ', '.join(c.mention for c in channels[:10]) if channels else 'channels for buying and selling'
+            embed.add_field(
+                name='Marketplace pick-up',
+                value=(
+                    f'When someone posts something for sale in {where}, VEKA asks them, and only them, whether to '
+                    'also show it on veka.gg. Nothing is shared unless they tap yes.'
+                ),
+                inline=False,
+            )
+            off.append(('marketplace', 'marketplace'))
+        if settings.bump_reminder_enabled:
+            embed.add_field(
+                name='Daily bump reminder',
+                value='A daily reminder to bump the server, posted in the commands channel once you choose one.',
+                inline=False,
+            )
+            off.append(('bump_reminder_enabled', 'bump reminder'))
+        if not off:
+            return False
+        sent = await feature_notices.notify_once(
+            guild, feature_notices.DEFAULTS_NOTICE, embed, feature_notices.off_view(guild.id, off)
+        )
+        if sent:
+            for channel in channels:
+                await feature_notices.mark_sent(guild.id, f'marketplace_channel:{channel.id}', 'defaults_notice')
+        return sent
+
+
+def setup(bot):
+    bot.add_cog(FeatureNotices(bot))

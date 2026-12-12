@@ -1,3 +1,5 @@
+from typing import Any, cast
+
 """Offline protocol, source isolation and explicit submission regressions."""
 
 from types import SimpleNamespace
@@ -70,9 +72,14 @@ async def test_ordinary_text_chat_never_imports(mock_bot, mock_guild, mock_user,
         id=1,
         author=mock_user,
         content='Selling something USD 20',
+        webhook_id=None,
+        attachments=[],
     )
+    # A listing-like post in a text channel is only asked about; nothing is saved before consent.
+    monkeypatch.setattr(cog, '_prompt', AsyncMock())
     await cog.on_message(message)
     save.assert_not_awaited()
+    cast(Any, cog._prompt).assert_awaited_once()
 
 
 async def test_forum_ingestion_is_private_unknown_price_and_silent(monkeypatch, mock_bot, mock_db, mock_guild):
