@@ -61,6 +61,14 @@ _EXPORT_QUERIES: tuple[tuple[str, str], ...] = (
            WHERE t.seller_id IN (SELECT id FROM users WHERE discord_id = $1)""",
     ),
     (
+        'marketplace_consent_prompts',
+        'SELECT to_jsonb(t) FROM marketplace_consent_prompts t WHERE t.author_id = $1::text::bigint',
+    ),
+    (
+        'marketplace_channel_changes',
+        'SELECT to_jsonb(t) FROM marketplace_binding_requests t WHERE t.requested_by = $1::text::bigint',
+    ),
+    (
         'marketplace_offers',
         """SELECT to_jsonb(t) FROM marketplace_offers t
            WHERE t.buyer_id IN (SELECT id FROM users WHERE discord_id = $1)""",

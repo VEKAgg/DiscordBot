@@ -154,6 +154,71 @@ class MarketplaceSync:
                         bool(category['active']),
                     )
 
+    async def register_channel(self, guild_id: int, channel_id: int, mode: str, *, auto: bool, **fields) -> bool:
+        """Tell core about a channel: one the bot found (auto, never overwrites) or a dashboard change.
+
+        Returns True when core created a new binding."""
+        body = {'mode': mode, 'auto': auto, **{k: v for k, v in fields.items() if v is not None}}
+        reply = await self.client.request('PUT', f'{BASE}/bindings/discord/{guild_id}/{channel_id}', body=body)
+        return bool(reply.get('created'))
+
+    async def communities(self) -> tuple[list[dict], str]:
+        """Communities a server's admins may send listings to, and the default one."""
+        reply = await self.client.request('GET', BASE + '/communities')
+        items = reply.get('items')
+        return (items if isinstance(items, list) else []), str(reply.get('default') or '')
+
+    async def refresh_communities(self) -> None:
+        items, default = await self.communities()
+        await self.db.execute(
+            'INSERT INTO marketplace_core_communities (id, body, refreshed_at) VALUES (TRUE, $1::jsonb, now()) '
+            'ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, refreshed_at = now()',
+            encode({'items': items, 'default': default}),
+        )
+
+    async def apply_requests(self) -> bool:
+        """Apply dashboard changes waiting in marketplace_binding_requests. True if any applied."""
+        rows = await self.db.fetch(
+            'SELECT guild_id, channel_id, mode, body, requested_at FROM marketplace_binding_requests '
+            'WHERE applied_at IS NULL ORDER BY requested_at LIMIT 10'
+        )
+        applied = False
+        for row in rows:
+            error = None
+            try:
+                await self.register_channel(
+                    row['guild_id'], row['channel_id'], row['mode'], auto=False, **decoded(row['body'])
+                )
+                applied = True
+            except CoreError as exc:
+                if exc.status >= 500:
+                    break  # core unavailable: retry later, in order
+                error = exc.code
+            # Only settle the request that was read; a newer one stays pending.
+            await self.db.execute(
+                'UPDATE marketplace_binding_requests SET applied_at = now(), error = $3 '
+                'WHERE guild_id = $1 AND channel_id = $2 AND requested_at = $4',
+                row['guild_id'],
+                row['channel_id'],
+                error,
+                row['requested_at'],
+            )
+        if applied:
+            await self.refresh_bindings()
+        return applied
+
+    async def known(self, guild_id: int, channel_id: int) -> bool:
+        """Whether core has any binding for the channel, enabled or not."""
+        return bool(
+            await self.db.fetchval(
+                'SELECT 1 FROM marketplace_core_bindings WHERE guild_id=$1 AND channel_id=$2', guild_id, channel_id
+            )
+        )
+
+    async def guild_bindings(self, guild_id: int) -> list[dict]:
+        rows = await self.db.fetch('SELECT body FROM marketplace_core_bindings WHERE guild_id=$1', guild_id)
+        return [decoded(r['body']) for r in rows]
+
     async def binding(self, guild_id: int, channel_id: int):
         row = await self.db.fetch_one(
             'SELECT body FROM marketplace_core_bindings WHERE guild_id=$1 AND channel_id=$2 '

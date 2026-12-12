@@ -43,6 +43,7 @@ EXTENSIONS = [
     'src.cogs.admin.welcome',
     'src.cogs.networking.networking',
     'src.cogs.marketplace.marketplace',
+    'src.cogs.admin.notices',
     'src.cogs.resources.feeds',
     'src.cogs.mentorship',
     'src.cogs.marketplace_enhanced',

@@ -50,13 +50,13 @@ TOGGLE_SETTINGS: dict[str, tuple[str, str, str]] = {
     'bump_reminder': (
         'Daily Bump Reminder',
         'bump_reminder_enabled',
-        'Daily reminder in the configured commands channel (off by default)',
+        'Daily reminder in the configured commands channel (on by default)',
     ),
     'welcome_cards': ('Welcome Cards', 'welcome_card_enabled', 'Render an image card for each new member'),
     'presence_tracking': (
         'Activity Tracking',
         'presence_tracking_enabled',
-        'Track games, coding apps and streaming time for stats (members can /privacy optout; no music)',
+        'Track games, coding apps and streaming time for stats (on by default; members can /privacy optout; no music)',
     ),
 }
 
