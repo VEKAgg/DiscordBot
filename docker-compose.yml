@@ -49,7 +49,7 @@ services:
       - traefik.http.routers.veka-api.middlewares=secure-headers@file,internal-only@file
       # /v1/health is public for status.veka.gg; the rest of the API is internal-only.
       - traefik.http.routers.veka-api-health.rule=Host(`api.veka.gg`) && Path(`/v1/health`)
-      - traefik.http.routers.veka-api-health.entrypoints=websecure
+      - traefik.http.routers.veka-api-health.entrypoints=websecure,public
       - traefik.http.routers.veka-api-health.tls=true
       - traefik.http.routers.veka-api-health.tls.certresolver=letsencrypt
       - traefik.http.routers.veka-api-health.middlewares=secure-headers@file
