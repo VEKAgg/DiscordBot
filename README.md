@@ -57,7 +57,7 @@ Channels and roles are configured per server with `/setup` or the dashboard. Acc
 
 When the core integration is configured, the bot replaces its Discord leaderboard snapshots about every 15 minutes. Grant the existing installation service key `leaderboard:write` in core; its name must match the installation used for Discord marketplace bindings. Guild snapshots contribute to community boards only through enabled bindings. Turning off the guild's Leaderboards module clears its guild snapshots on the next successful sync; it does not change the bot's global activity totals.
 
-Snapshots send up to 100 Discord IDs and values per scope, metric (XP, messages, voice seconds) and period (rolling 7 or 30 UTC days, or all time). No names, messages, or presence metrics are sent. Core keeps only linked accounts with a public profile that opted into leaderboard visibility, and expires snapshots after 24 hours. Because the bot caps snapshots before core applies these filters, the website may show fewer than 100 entries.
+Snapshots send up to 100 Discord IDs and values per scope, metric (XP, messages, voice seconds) and period (rolling 7 or 30 UTC days, or all time). No names, messages, or presence metrics are sent. Core keeps only linked accounts with a public profile that have not turned off leaderboard visibility, and expires snapshots after 24 hours. Because the bot caps snapshots before core applies these filters, the website may show fewer than 100 entries.
 
 ## Development
 
