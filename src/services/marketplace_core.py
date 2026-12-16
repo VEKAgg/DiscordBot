@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from src.database.database import Database, db
+from src.services.leaderboard_sync import BoardEntry
 from src.services.marketplace_images import StoredImage, validated_core_image
 
 logger = logging.getLogger('VEKA.marketplace.core')
@@ -63,6 +64,24 @@ class CoreClient:
             raise CoreError(503, 'core_unconfigured')
         if not path.startswith(BASE + '/'):
             raise ValueError('Invalid marketplace integration path')
+        return await self._request(method, path, body=body, data=data, key=key, binary=binary)
+
+    async def replace_leaderboard(
+        self, guild_id: int | None, metric: str, period: str, entries: list[BoardEntry]
+    ) -> None:
+        if not (self.origin and self.key):
+            raise CoreError(503, 'core_unconfigured')
+        if metric not in {'xp', 'messages', 'voice'} or period not in {'week', 'month', 'all'}:
+            raise ValueError('Invalid leaderboard board')
+        scope = 'global' if guild_id is None else str(int(guild_id))
+        await self._request(
+            'PUT',
+            f'/v1/integrations/leaderboard/discord/{scope}/{metric}/{period}',
+            body={'entries': entries},
+            no_content=True,
+        )
+
+    async def _request(self, method, path, *, body=None, data=None, key=None, binary=False, no_content=False):
         if self.session is None or self.session.closed:
             self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), trust_env=False)
         headers = {'X-Veka-Service-Key': self.key}
@@ -89,6 +108,10 @@ class CoreClient:
                         code = 'core_error'
                     retry = response.headers.get('Retry-After', '0')
                     raise CoreError(response.status, code, int(retry) if retry.isdecimal() else 0)
+                if no_content:
+                    if response.status != 204:
+                        raise CoreError(502, 'invalid_core_status')
+                    return None
                 if binary:
                     mime = response.headers.get('Content-Type', '').split(';')[0].strip().lower()
                     try:

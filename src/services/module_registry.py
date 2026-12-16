@@ -30,7 +30,7 @@ MODULES = (
     Module(
         'leaderboards',
         'Leaderboards',
-        'Server rankings, scheduled boards and seasons.',
+        'Server rankings, scheduled boards, seasons and community website leaderboard sync for public opt-ins.',
         'engagement',
         ('leaderboard', 'setupleaderboard', 'most', 'stats', 'serverstats'),
         ('activity',),

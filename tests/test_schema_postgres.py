@@ -376,6 +376,46 @@ async def test_week_chat_leaderboard_reads_per_guild_rollups(migrated_db, monkey
 
 
 @pytest.mark.asyncio(loop_scope='module')
+async def test_public_discord_snapshots_use_scoped_rollups_and_voice_seconds(migrated_db):
+    from datetime import date
+
+    from src.services.leaderboard_sync import read_boards
+
+    await migrated_db.execute(
+        "INSERT INTO users (discord_id, points, total_messages, total_voice_minutes) VALUES ('892001', 99, 20, 11)"
+    )
+    await migrated_db.execute(
+        """
+        INSERT INTO user_activity_daily (guild_id, user_id, activity_date, xp_earned, messages, voice_minutes)
+        VALUES (891001, 892001, '2040-12-16', 1, 2, 3),
+               (891001, 892001, '2040-12-01', 4, 5, 6),
+               (891002, 892001, '2040-12-16', 7, 8, 9)
+        """
+    )
+    today = date(2040, 12, 16)
+    guild = await read_boards(891001, today, migrated_db)
+    global_boards = await read_boards(None, today, migrated_db)
+    assert guild['messages', 'week'] == [{'provider_user_id': '892001', 'value': 2}]
+    assert guild['xp', 'month'] == [{'provider_user_id': '892001', 'value': 5}]
+    assert guild['voice', 'all'] == [{'provider_user_id': '892001', 'value': 540}]
+    assert global_boards['voice', 'week'] == [{'provider_user_id': '892001', 'value': 720}]
+    assert {'provider_user_id': '892001', 'value': 99} in global_boards['xp', 'all']
+    assert len(guild) == len(global_boards) == 9
+    assert all(not entries for entries in (await read_boards(891003, today, migrated_db)).values())
+
+    await migrated_db.execute(
+        """
+        INSERT INTO user_activity_daily (guild_id, user_id, activity_date, messages)
+        SELECT 891004, user_id, '2040-12-16', user_id FROM generate_series(1, 105) user_id
+        """
+    )
+    ranked = (await read_boards(891004, today, migrated_db))['messages', 'week']
+    assert [row['value'] for row in ranked] == list(range(105, 5, -1))
+    await migrated_db.execute('DELETE FROM user_activity_daily WHERE guild_id BETWEEN 891001 AND 891004')
+    await migrated_db.execute("DELETE FROM users WHERE discord_id = '892001'")
+
+
+@pytest.mark.asyncio(loop_scope='module')
 async def test_privacy_delete_erases_activity_and_opts_out(migrated_db, monkeypatch):
     from unittest.mock import MagicMock
 

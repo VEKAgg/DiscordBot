@@ -16,6 +16,7 @@ from src.services.marketplace_ingestion import MarketplaceIngestion, available_c
 
 async def test_client_wire_contract_and_no_redirect_key_forwarding():
     seen = []
+    leaderboard_seen = []
 
     async def handler(request):
         seen.append(
@@ -31,7 +32,12 @@ async def test_client_wire_contract_and_no_redirect_key_forwarding():
     async def redirect(_request):
         return web.Response(status=302, headers={'Location': 'https://not-contacted.example/'})
 
+    async def leaderboard(request):
+        leaderboard_seen.append((request.path, request.headers.get('X-Veka-Service-Key'), await request.json()))
+        return web.Response(status=204)
+
     app = web.Application()
+    app.router.add_put('/v1/integrations/leaderboard/discord/{scope}/voice/week', leaderboard)
     app.router.add_put(BASE + '/test', handler)
     app.router.add_get(BASE + '/redirect', redirect)
     runner = web.AppRunner(app)
@@ -46,6 +52,16 @@ async def test_client_wire_contract_and_no_redirect_key_forwarding():
         with pytest.raises(CoreError) as error:
             await client.request('GET', BASE + '/redirect')
         assert error.value.status == 302
+        await client.replace_leaderboard(None, 'voice', 'week', [{'provider_user_id': '12', 'value': 60}])
+        await client.replace_leaderboard(99, 'voice', 'week', [])
+        assert leaderboard_seen == [
+            (
+                '/v1/integrations/leaderboard/discord/global/voice/week',
+                'fake-key',
+                {'entries': [{'provider_user_id': '12', 'value': 60}]},
+            ),
+            ('/v1/integrations/leaderboard/discord/99/voice/week', 'fake-key', {'entries': []}),
+        ]
     finally:
         await client.close()
         await runner.cleanup()

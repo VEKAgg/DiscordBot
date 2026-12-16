@@ -50,6 +50,7 @@ EXTENSIONS = [
     'src.cogs.portfolio.portfolio_manager',
     # 'src.cogs.radio.radio',  # disabled until needed — spoken-word only, see AGENTS.md "Content policy"
     'src.cogs.rpg.rpg_manager',
+    'src.cogs.rpg.leaderboard_sync',
     'src.cogs.stats',
     'src.cogs.privacy',
     'src.cogs.external.info',
