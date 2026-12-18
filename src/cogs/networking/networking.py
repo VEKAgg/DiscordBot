@@ -16,6 +16,7 @@ from src.utils.outbound import outbound
 from src.utils.safety import DatabaseUnavailableError, safe_command, safe_send, safe_slash_command
 
 logger = logging.getLogger('VEKA.networking')
+_DIRECTORY_PAGE_SIZE = 10
 
 
 class ConnectionRequestView(nextcord.ui.View):
@@ -762,97 +763,87 @@ class Networking(commands.Cog):
         )
         await safe_send(interaction, embed=embed, ephemeral=True)
 
-    @directory_group.subcommand(name='search', description='Search members by skill or timezone')
+    @directory_group.subcommand(name='search', description='Search this server by skill, timezone, or both')
     @safe_slash_command(requires_db=True)
     async def directory_search(
         self,
         interaction: nextcord.Interaction,
-        skill: str = nextcord.SlashOption(name='skill', description='Skill to search for', required=False),
-        timezone: str = nextcord.SlashOption(
-            name='timezone', description='Timezone to search for (e.g. UTC, EST)', required=False
+        skill: str | None = nextcord.SlashOption(name='skill', description='Exact skill name', required=False),
+        timezone: str | None = nextcord.SlashOption(
+            name='timezone', description='Exact profile timezone (e.g. UTC, EST)', required=False
         ),
+        page: int = nextcord.SlashOption(description='Results page', min_value=1, default=1, required=False),
     ):
-        if not skill and not timezone:
-            embed = await error_embed(
-                'Missing Filter',
-                'Provide at least one filter: `skill` or `timezone`.',
-                contributor_source=__name__,
-                user=interaction.user,
-            )
-            await safe_send(interaction, embed=embed, ephemeral=True)
+        guild = interaction.guild
+        if guild is None:
+            await safe_send(interaction, 'Search the directory from a server.', ephemeral=True)
+            return
+
+        skill = (skill or '').strip() or None
+        timezone = (timezone or '').strip() or None
+        if skill is None and timezone is None:
+            await safe_send(interaction, 'Provide at least one filter: `skill` or `timezone`.', ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True)
 
-        try:
-            if skill:
-                # Search for profiles where skills array contains the skill (case-insensitive)
-                rows = await db.fetch(
-                    """SELECT p.user_id, p.title, p.skills, p.bio, u.discord_id
-                       FROM profiles p
-                       JOIN users u ON p.user_id = u.id
-                       WHERE EXISTS (
-                           SELECT 1 FROM unnest(p.skills) AS s
-                           WHERE LOWER(s) = LOWER($1)
-                       )
-                       ORDER BY p.last_updated DESC
-                       LIMIT 25""",
-                    skill,
-                )
-            else:
-                # Search by timezone
-                rows = await db.fetch(
-                    """SELECT p.user_id, p.title, p.skills, p.bio, p.timezone, u.discord_id
-                       FROM profiles p
-                       JOIN users u ON p.user_id = u.id
-                       WHERE LOWER(p.timezone) = LOWER($1)
-                       ORDER BY p.last_updated DESC
-                       LIMIT 25""",
-                    timezone,
-                )
+        # Profiles are global. Only profiles voluntarily created by members we can confirm
+        # in this guild are eligible; presence opt-out is unrelated to profile visibility.
+        member_ids = [str(member.id) for member in guild.members if not member.bot and not member.pending]
+        rows = (
+            await db.fetch(
+                """SELECT p.title, p.skills, p.bio, p.timezone, u.discord_id
+                   FROM profiles p
+                   JOIN users u ON p.user_id = u.id
+                   WHERE u.discord_id = ANY($1::varchar[])
+                     AND ($2::text IS NULL OR EXISTS (
+                         SELECT 1 FROM unnest(p.skills) AS s WHERE LOWER(s) = LOWER($2)
+                     ))
+                     AND ($3::text IS NULL OR LOWER(p.timezone) = LOWER($3))
+                   ORDER BY p.last_updated DESC NULLS LAST, p.user_id
+                   LIMIT $4 OFFSET $5""",
+                member_ids,
+                skill,
+                timezone,
+                _DIRECTORY_PAGE_SIZE + 1,
+                (page - 1) * _DIRECTORY_PAGE_SIZE,
+            )
+            if member_ids
+            else []
+        )
 
-            if not rows:
-                embed = await info_embed(
-                    title='No Results',
-                    description=f'No members found matching **{skill or timezone}**.',
-                    contributor_source=__name__,
-                    user=interaction.user,
-                )
-                await interaction.followup.send(embed=embed, ephemeral=True)
-                return
-
-            embed = await info_embed(
-                title=f'Directory: {skill or timezone}',
-                description=f'{len(rows)} member{"s" if len(rows) != 1 else ""} found.',
-                contributor_source=__name__,
-                user=interaction.user,
+        embed = await info_embed(title='Member Directory', contributor_source=__name__, user=interaction.user)
+        # Membership may have changed while waiting for the query or embed footer.
+        for row in rows[:_DIRECTORY_PAGE_SIZE]:
+            member = guild.get_member(int(row['discord_id']))
+            if member is None or member.bot or member.pending:
+                continue
+            skills = clip_text(', '.join((row['skills'] or [])[:5]) or 'Not set', 100)
+            title = clip_text(row['title'] or 'Not set', 100)
+            zone = clip_text(row['timezone'] or 'Not set', 64)
+            bio = clip_text(row['bio'] or 'Not set', 80)
+            embed.add_field(
+                name=clip_text(member.display_name, 128),
+                value=f'{member.mention}\nTitle: {title}\nSkills: {skills}\nTimezone: {zone}\nBio: {bio}',
+                inline=False,
             )
 
-            for row in rows[:10]:
-                member = interaction.guild.get_member(int(row['discord_id'])) if interaction.guild else None
-                name = member.display_name if member else f'User {row["discord_id"]}'
-                skills = row.get('skills') or []
-                if isinstance(skills, str):
-                    skills = [s.strip() for s in skills.split(',') if s.strip()]
-                skills_text = ', '.join(skills[:5]) if skills else 'None'
-                bio_text = (row.get('bio') or 'No bio')[:80]
-                embed.add_field(
-                    name=name,
-                    value=f'Title: {row.get("title") or "N/A"}\nSkills: {skills_text}\nBio: {bio_text}',
-                    inline=False,
-                )
-
-            await interaction.followup.send(embed=embed, ephemeral=True)
-
-        except Exception as e:
-            logger.error('Directory search error: %s', e, exc_info=True)
-            embed = await error_embed(
-                'Search Error',
-                'An error occurred while searching the directory.',
-                contributor_source=__name__,
-                user=interaction.user,
+        has_next = len(rows) > _DIRECTORY_PAGE_SIZE
+        if embed.fields:
+            count = len(embed.fields)
+            embed.description = (
+                f'Page {page} · Showing {count} member{"s" if count != 1 else ""}.\n'
+                'Choose a member in `/profile view` to see their full profile, or use '
+                '`/connect request` and select them to send a request.'
             )
-            await interaction.followup.send(embed=embed, ephemeral=True)
+        elif page == 1 and not has_next:
+            embed.title = 'No Results'
+            embed.description = 'No members in this server match your filters. Try a different skill or timezone.'
+        else:
+            embed.description = f'No matching members on page {page}. Try `page:1` or change your filters.'
+        if has_next:
+            embed.description += f'\nFor more results, repeat the same search with `page:{page + 1}`.'
+        await safe_send(interaction, embed=embed, ephemeral=True)
 
     @commands.command(name='profile', description='View a professional profile')
     @safe_command(requires_db=True)

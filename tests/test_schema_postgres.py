@@ -94,6 +94,57 @@ async def test_every_static_sql_statement_prepares(migrated_db):
 
 
 @pytest.mark.asyncio(loop_scope='module')
+async def test_directory_filters_guild_and_both_terms_before_paginating(
+    migrated_db, mock_bot, mock_interaction, monkeypatch
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from src.cogs.networking import networking
+    from src.core.runtime_state import runtime_state
+
+    monkeypatch.setattr(runtime_state, 'db_available', True)
+    ids = list(range(31001, 31041))
+    await migrated_db.execute(
+        """INSERT INTO users (discord_id)
+           SELECT id FROM unnest($1::varchar[]) AS id""",
+        list(map(str, ids)),
+    )
+    await migrated_db.execute(
+        """INSERT INTO profiles (user_id, title, skills, timezone, last_updated)
+           SELECT id, discord_id,
+                  ARRAY[CASE WHEN discord_id = '31012' THEN 'Rust' ELSE 'Python' END],
+                  CASE WHEN discord_id = '31013' THEN 'EST' ELSE 'UTC' END,
+                  TIMESTAMP '2026-01-01' + CASE WHEN discord_id >= '31012' THEN INTERVAL '1 day' ELSE INTERVAL '0' END
+           FROM users WHERE discord_id = ANY($1::varchar[])""",
+        list(map(str, ids)),
+    )
+    members = {
+        i: SimpleNamespace(id=i, display_name=f'Member {i}', mention=f'<@{i}>', bot=i == 31014, pending=i == 31015)
+        for i in ids[:15]
+    }
+    mock_interaction.guild.members = list(members.values())
+    mock_interaction.guild.get_member.side_effect = members.get
+    mock_interaction.response.defer = AsyncMock()
+    mock_interaction.response.is_done.return_value = True
+    monkeypatch.setattr(networking, 'db', migrated_db)
+    monkeypatch.setattr('src.utils.footer.db', migrated_db)
+    cog = networking.Networking(mock_bot)
+
+    async def search(skill, timezone, page):
+        await cog.directory_search.callback(cog, mock_interaction, skill, timezone, page)
+        return mock_interaction.followup.send.call_args.kwargs['embed']
+
+    first = await search('python', 'utc', 1)
+    second = await search('python', 'utc', 2)
+    assert len(first.fields) == 10 and 'page:2' in first.description
+    assert len(second.fields) == 1 and 'For more results' not in second.description
+    assert {f.name for f in [*first.fields, *second.fields]} == {f'Member {i}' for i in ids[:11]}
+    assert (await search('python', None, 1)).fields[0].name == 'Member 31013'
+    assert (await search(None, 'utc', 1)).fields[0].name == 'Member 31012'
+
+
+@pytest.mark.asyncio(loop_scope='module')
 async def test_warnings_accept_discord_snowflakes(migrated_db):
     """H-05: warnings.user_id / moderator_id must hold 64-bit Discord IDs."""
     guild_id, user_id, mod_id = 1088553066334273537, 941009204045557842, 1222548162741538938
