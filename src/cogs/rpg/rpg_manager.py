@@ -386,7 +386,8 @@ class RPGManager(commands.Cog):
         """A server's auto-updating leaderboard: its all-time XP plus the last 30 days of activity there."""
         if guild is None:
             return None
-        xp_data = await self._get_stat_leaderboard('points', None, limit=LEADERBOARD_TOP_N, guild_id=guild.id)
+        boards = await activity_service.discord_status_boards(guild.id, xp_limit=LEADERBOARD_TOP_N)
+        xp_data = boards.get('points', [])
         if not xp_data:
             return None
 
@@ -414,7 +415,7 @@ class RPGManager(commands.Cog):
             ('total_coding_minutes', '\U0001f4bb Coding minutes'),
         ]
         for column, title in stat_configs:
-            rows = await self._get_stat_leaderboard(column, 'month', guild_id=guild.id)
+            rows = boards.get(column, [])
             if not rows:
                 continue
             stat_lines = []

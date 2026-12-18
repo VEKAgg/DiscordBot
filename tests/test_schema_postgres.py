@@ -475,6 +475,55 @@ async def test_week_chat_leaderboard_reads_per_guild_rollups(migrated_db, monkey
 
 
 @pytest.mark.asyncio(loop_scope='module')
+async def test_discord_status_boards_match_six_queries_in_one_fetch(migrated_db, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src.services import activity_service as svc
+
+    guild_id = 893001
+    await migrated_db.execute(
+        """
+        INSERT INTO users (discord_id, presence_opt_in)
+        SELECT user_id::text, user_id <> 894001 FROM generate_series(894001, 894011) user_id
+        """
+    )
+    start = svc.period_start('month')
+    await migrated_db.execute(
+        """
+        INSERT INTO user_activity_daily
+            (guild_id, user_id, activity_date, xp_earned, messages, voice_minutes,
+             streaming_minutes, gaming_minutes, coding_minutes)
+        SELECT $1::bigint, user_id, $2::date, 5, 4, 3, 2, 6, 7 FROM generate_series(894001, 894012) user_id
+        UNION ALL
+        SELECT $1::bigint, 894012, $2::date - 1, 9, 99, 99, 99, 99, 99
+        UNION ALL
+        SELECT $1::bigint + 1, 894003, $2::date, 100, 99, 99, 99, 99, 99
+        """,
+        guild_id,
+        start,
+    )
+    fetch = AsyncMock(wraps=migrated_db.fetch)
+    monkeypatch.setattr(migrated_db, 'fetch', fetch)
+    monkeypatch.setattr(svc, 'db', migrated_db)
+    expected = {
+        key: await svc.leaderboard(
+            key, None if key == 'points' else 'month', guild_id=guild_id, limit=3 if key == 'points' else 10
+        )
+        for key in svc.DAILY_COLUMNS
+    }
+    assert fetch.await_count == 6
+    fetch.reset_mock()
+    boards = await svc.discord_status_boards(guild_id, xp_limit=3)
+    fetch.assert_awaited_once()
+    assert boards == expected
+    assert boards['points'][0] == {'discord_id': '894012', 'value': 14}
+    assert boards['total_messages'][0] == {'discord_id': '894001', 'value': 4}
+    assert [row['discord_id'] for row in boards['total_coding_minutes']] == [str(i) for i in range(894002, 894012)]
+    await migrated_db.execute('DELETE FROM user_activity_daily WHERE guild_id BETWEEN 893001 AND 893002')
+    await migrated_db.execute("DELETE FROM users WHERE discord_id BETWEEN '894001' AND '894011'")
+
+
+@pytest.mark.asyncio(loop_scope='module')
 async def test_public_discord_snapshots_use_scoped_rollups_and_voice_seconds(migrated_db):
     from datetime import date
 

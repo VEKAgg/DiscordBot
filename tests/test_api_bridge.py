@@ -8,7 +8,7 @@ from nextcord.ext import commands
 
 import src.cogs.admin.api_bridge as bridge_module
 from src.cogs.admin.api_bridge import ApiBridge
-from src.utils.safety import DatabaseUnavailableError
+from src.utils.safety import DatabaseQueryError, DatabaseUnavailableError
 
 
 async def test_bot_role_assignment_marks_guild_and_refreshes_on_next_tick(monkeypatch, mock_db):
@@ -27,6 +27,27 @@ async def test_bot_role_assignment_marks_guild_and_refreshes_on_next_tick(monkey
     await bridge.publish()
     assert mock_db.execute.call_args.args == (bridge_module._SNAPSHOT_SQL, 77)
     assert not bridge._dirty
+
+
+async def test_snapshot_query_error_keeps_later_guilds_fresh(monkeypatch, mock_db):
+    guilds = [MagicMock(spec=nextcord.Guild, id=i) for i in range(76, 79)]
+    bot = MagicMock(spec=commands.Bot, guilds=guilds, latency=0.01, outbound=None)
+    bridge = ApiBridge(bot)
+    monkeypatch.setattr(bridge_module, 'db', mock_db)
+    monkeypatch.setattr(bridge_module.runtime_state, 'db_available', True)
+    monkeypatch.setattr(bridge_module, 'guild_snapshot', lambda g: (g.id,))
+
+    def write(sql, *args):
+        if sql == bridge_module._SNAPSHOT_SQL and args == (77,):
+            raise DatabaseQueryError('one guild cannot be upserted')
+
+    mock_db.execute = AsyncMock(side_effect=write)
+    await bridge.publish()
+    await bridge.publish()
+    assert bridge._dirty == {77}
+    assert [
+        args.args[1] for args in mock_db.execute.await_args_list if args.args[0] == bridge_module._SNAPSHOT_SQL
+    ] == [76, 77, 78, 77]
 
 
 async def test_failed_snapshot_retains_dirty_guild_for_retry(monkeypatch, mock_db):

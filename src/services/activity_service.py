@@ -322,6 +322,47 @@ async def leaderboard(
     return [dict(row) for row in rows]
 
 
+async def discord_status_boards(guild_id: int, *, xp_limit: int) -> dict[str, list[dict]]:
+    """Read the six auto-leaderboard fields in one snapshot and one guild rollup scan."""
+    rows = await db.fetch(
+        """
+        WITH totals AS (
+            SELECT user_id, SUM(xp_earned) AS xp,
+                   SUM(messages) FILTER (WHERE activity_date >= $2) AS messages,
+                   SUM(voice_minutes) FILTER (WHERE activity_date >= $2) AS voice,
+                   SUM(streaming_minutes) FILTER (WHERE activity_date >= $2) AS streaming,
+                   SUM(gaming_minutes) FILTER (WHERE activity_date >= $2) AS gaming,
+                   SUM(coding_minutes) FILTER (WHERE activity_date >= $2) AS coding
+            FROM user_activity_daily
+            WHERE guild_id = $1 AND activity_date >= DATE '2000-01-01'
+            GROUP BY user_id
+        ), ranked AS (
+            SELECT t.user_id, m.column_name, m.value,
+                   row_number() OVER (PARTITION BY m.column_name ORDER BY m.value DESC, t.user_id) AS rank
+            FROM totals t
+            LEFT JOIN users u ON u.discord_id = t.user_id::text AND u.presence_opt_in
+            CROSS JOIN LATERAL (VALUES
+                ('points', t.xp, FALSE), ('total_messages', t.messages, FALSE),
+                ('total_voice_minutes', t.voice, FALSE), ('total_streaming_minutes', t.streaming, TRUE),
+                ('total_gaming_minutes', t.gaming, TRUE), ('total_coding_minutes', t.coding, TRUE)
+            ) m(column_name, value, presence)
+            WHERE m.value > 0 AND (NOT m.presence OR u.discord_id IS NOT NULL)
+        )
+        SELECT user_id::text AS discord_id, column_name, value::bigint
+        FROM ranked
+        WHERE rank <= CASE WHEN column_name = 'points' THEN $3::int ELSE 10 END
+        ORDER BY column_name, rank
+        """,
+        guild_id,
+        period_start('month'),
+        xp_limit,
+    )
+    boards: dict[str, list[dict]] = {}
+    for row in rows:
+        boards.setdefault(row['column_name'], []).append({'discord_id': row['discord_id'], 'value': row['value']})
+    return boards
+
+
 async def member_period_totals(user_id: int, guild_id: int, period: str) -> dict:
     """One member's sums for a per-server period (messages, voice, XP, commands; presence minutes only
     if the member hasn't opted out). Same figures the period leaderboards use."""

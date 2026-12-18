@@ -119,16 +119,22 @@ class ApiBridge(commands.Cog):
         self._ticks += 1
         targets = self.bot.guilds if full else [g for g in self.bot.guilds if g.id in self._dirty]
         self._dirty.update(guild.id for guild in targets)
+        first_error: Exception | None = None
         for guild in targets:
             self._dirty.discard(guild.id)
             try:
                 await db.execute(_SNAPSHOT_SQL, *guild_snapshot(guild))
-            except Exception:
+            except Exception as exc:
                 self._mark(guild)
-                raise
+                if not runtime_state.db_available:
+                    raise  # Leave the rest dirty without probing an unavailable DB for each guild.
+                logger.warning('Dashboard snapshot failed for guild %s (%s)', guild.id, type(exc).__name__)
+                first_error = first_error or exc
         if full:
             current = [g.id for g in self.bot.guilds]
             await db.execute('DELETE FROM bot_guild_snapshot WHERE NOT (guild_id = ANY($1::bigint[]))', current)
+        if first_error is not None:
+            raise first_error  # Keep the background task's existing consecutive-failure alert.
 
     @publish.before_loop
     async def before_publish(self) -> None:
