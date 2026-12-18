@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import os
 import pathlib
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -315,6 +316,53 @@ async def test_marketplace_image_roundtrip_and_attachment_identity(migrated_db, 
     download.assert_awaited_once()
     assert await store.capture_attachments('PGIMAGE', [], message_id=888102) == 0
     assert await store.get('PGIMAGE') is None
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_discord_progress_matches_awards_and_server_scope(migrated_db, monkeypatch, mock_bot, mock_interaction):
+    from src.cogs.rpg import rpg_manager
+    from src.services import activity_service as svc
+
+    monkeypatch.setattr(rpg_manager, 'db', migrated_db)
+    monkeypatch.setattr(svc, 'db', migrated_db)
+    monkeypatch.setattr('src.utils.footer.build_footer', AsyncMock(return_value=''))
+    monkeypatch.setattr(rpg_manager.runtime_state, 'db_available', True)
+    cog = rpg_manager.RPGManager(mock_bot)
+    user, local, other, no_leveling = 770_001, 770_002, 770_003, 770_004
+    await svc.award('voice', [svc.Award(user, local, quantity=60, xp_base=99)])
+    progress, rank, _ = await cog._global_rank_status(user)
+    assert (progress.level, progress.remaining) == (0, 1)
+    assert rank is not None
+
+    await svc.award('message', [svc.Award(user, other, quantity=1, xp_base=1)])
+    progress, _, _ = await cog._global_rank_status(user)
+    saved_level = await migrated_db.fetchval('SELECT level FROM users WHERE discord_id = $1', str(user))
+    assert (progress.total_xp, progress.level, progress.remaining) == (100, saved_level, 300)
+    assert saved_level == 1
+
+    await migrated_db.execute(
+        "INSERT INTO guild_modules (guild_id, disabled) VALUES ($1, ARRAY['leveling'])", no_leveling
+    )
+    await svc.award('voice', [svc.Award(user, no_leveling, quantity=20, xp_base=20)])
+    assert (await cog._global_rank_status(user))[0].total_xp == 100
+
+    await migrated_db.execute(
+        """INSERT INTO user_activity_daily (user_id, guild_id, activity_date, xp_earned, gaming_minutes)
+           VALUES ($1, $2, (NOW() AT TIME ZONE 'UTC')::date - 7, 150, 0),
+                  ($1, $2, (NOW() AT TIME ZONE 'UTC')::date - 1, 0, 10)""",
+        user,
+        local,
+    )
+    await migrated_db.execute('UPDATE users SET presence_opt_in = FALSE WHERE discord_id = $1', str(user))
+    mock_interaction.user.id = user
+    for guild, xp, voice in [(local, 99, '1h 0m'), (other, 1, '0m'), (no_leveling, 0, '20m')]:
+        mock_interaction.guild.id = guild
+        await cog.activity_summary_command.callback(cog, mock_interaction, user=None)
+        summary = mock_interaction.response.send_message.await_args.kwargs['embed'].description
+        assert f'{xp} XP earned in this server**' in summary
+        assert f'**{voice}**' in summary
+        assert 'Current streak (all servers)' in summary
+        assert 'Gaming' not in summary
 
 
 @pytest.mark.asyncio(loop_scope='module')

@@ -7,6 +7,8 @@ import io
 
 from PIL import Image, ImageDraw, ImageFont
 
+from src.utils.level_progress import LevelProgress
+
 _Font = ImageFont.FreeTypeFont | ImageFont.ImageFont
 
 
@@ -32,10 +34,8 @@ def _load_fonts(large: int, medium: int, small: int) -> tuple[_Font, _Font, _Fon
 def _generate_rank_card_sync(
     username: str,
     avatar_bytes: bytes | None,
-    level: int,
-    current_xp: int,
-    xp_needed: int,
-    rank: int,
+    progress: LevelProgress,
+    rank: int | None,
     streak: int,
 ) -> io.BytesIO:
     """Synchronous rank card generation (run in thread)."""
@@ -110,20 +110,17 @@ def _generate_rank_card_sync(
     display_name = username[:20] + ('...' if len(username) > 20 else '')
     draw.text((text_x, 40), display_name, fill=white, font=font_large)
 
-    # Rank badge
-    rank_text = f'#{rank}' if rank else 'Unranked'
-    draw.text((text_x, 82), rank_text, fill=orange, font=font_medium)
-
-    # Level
-    draw.text((text_x, 115), f'Level {level}', fill=gray, font=font_medium)
-
-    # Streak
+    rank_text = f'Rank #{rank}' if rank else 'Unranked'
+    draw.text((text_x, 82), f'{rank_text}  |  All servers', fill=orange, font=font_medium)
+    draw.text(
+        (text_x, 115), f'Level {progress.level:,}  |  {progress.total_xp:,} total XP', fill=white, font=font_medium
+    )
     if streak > 0:
-        draw.text((text_x + 150, 115), f'\U0001f525 {streak}d', fill=orange, font=font_medium)
+        draw.text((text_x, 148), f'Current streak: {streak}d', fill=gray, font=font_small)
 
     # --- Progress bar ---
     bar_x = text_x
-    bar_y = 170
+    bar_y = 179
     bar_width = width - text_x - 40
     bar_height = 24
     bar_radius = bar_height // 2
@@ -135,23 +132,14 @@ def _generate_rank_card_sync(
         fill='#1A1A2E',
     )
 
-    # Filled portion
-    progress = min(1.0, current_xp / xp_needed) if xp_needed > 0 else 0
-    filled_width = max(0, int(progress * bar_width))
+    filled_width = progress.filled(bar_width)
     if filled_width > 0:
-        # Gradient effect (solid orange)
         draw.rounded_rectangle(
-            (bar_x, bar_y, bar_x + filled_width, bar_y + bar_height),
+            (bar_x, bar_y, bar_x + filled_width - 1, bar_y + bar_height),
             radius=bar_radius,
             fill=orange,
         )
-
-    # XP text on bar
-    xp_text = f'{current_xp:,} / {xp_needed:,} XP'
-    bbox = draw.textbbox((0, 0), xp_text, font=font_small)
-    text_w = bbox[2] - bbox[0]
-    text_x_center = bar_x + (bar_width - text_w) // 2
-    draw.text((text_x_center, bar_y + 3), xp_text, fill=white, font=font_small)
+    draw.text((bar_x, 217), f'{progress.progress_text}  |  {progress.remaining_text}', fill=white, font=font_small)
 
     # Export to BytesIO
     buffer = io.BytesIO()
@@ -163,10 +151,8 @@ def _generate_rank_card_sync(
 async def generate_rank_card(
     username: str,
     avatar_bytes: bytes | None,
-    level: int,
-    current_xp: int,
-    xp_needed: int,
-    rank: int,
+    progress: LevelProgress,
+    rank: int | None,
     streak: int,
 ) -> io.BytesIO:
     """Generate a rank card image asynchronously."""
@@ -174,9 +160,7 @@ async def generate_rank_card(
         _generate_rank_card_sync,
         username,
         avatar_bytes,
-        level,
-        current_xp,
-        xp_needed,
+        progress,
         rank,
         streak,
     )
