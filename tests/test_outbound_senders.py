@@ -83,7 +83,8 @@ async def test_honeypot_raid_sends_one_alert_and_one_digest():
 # ---------------------------------------------------------------- welcome
 
 
-async def test_welcome_raid_batches_joins_without_cards():
+async def test_welcome_raid_batches_joins_without_cards(mock_bot):
+    mock_bot.load_extension('src.cogs.admin.help')
     channel = _text_channel()
     guild = MagicMock()
     guild.id = 10
@@ -92,7 +93,7 @@ async def test_welcome_raid_batches_joins_without_cards():
     guild.icon = None
     guild.get_channel = MagicMock(return_value=channel)
     settings = GuildSettings(guild_id=10, welcome_channel_id=7, welcome_card_enabled=True)
-    cog = Welcome(MagicMock())
+    cog = Welcome(mock_bot)
     cog._download_asset = AsyncMock(return_value=None)  # type: ignore[method-assign]
     out, sent = _recording_outbound()
     flushes: list = []
@@ -125,6 +126,9 @@ async def test_welcome_raid_batches_joins_without_cards():
     assert len(batches) == 1
     # 35 batched joins: 30 mentions shown, the rest summarised.
     assert batches[0]['embed'].description.endswith('and 5 others!')
+    assert [field.name for field in batches[0]['embed'].fields] == ['New here?']
+    assert '`/help`' in batches[0]['embed'].fields[0].value
+    assert batches[0]['allowed_mentions'].to_dict() == nextcord.AllowedMentions.none().to_dict()
 
 
 # ---------------------------------------------------------------- squad ping

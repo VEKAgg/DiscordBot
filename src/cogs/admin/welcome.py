@@ -56,6 +56,15 @@ class Welcome(commands.Cog):
             self._recent_joins.pop(guild_id, None)
         return len(joins) > RAID_JOIN_THRESHOLD
 
+    def _add_getting_started(self, embed: nextcord.Embed) -> None:
+        # Use a separate field so staff-written templates render unchanged.
+        if self.bot.get_cog('Help') is not None:
+            embed.add_field(
+                name='New here?',
+                value='Use `/help` in a channel that allows slash commands to find people and see what you can do here.',
+                inline=False,
+            )
+
     async def _flush_batch(self, guild: nextcord.Guild, channel: nextcord.TextChannel) -> None:
         await asyncio.sleep(RAID_WINDOW_SECONDS)
         batch = self._batches.pop(guild.id, None)
@@ -72,6 +81,7 @@ class Welcome(commands.Cog):
             description=f'Welcome {", ".join(shown)}' + (f' and {more} others' if more else '') + '!',
             contributor_source=__name__,
         )
+        self._add_getting_started(embed)
         await outbound.send(
             channel,
             kind='welcome_batch',
@@ -115,11 +125,12 @@ class Welcome(commands.Cog):
             embed = await info_embed(
                 title=f'Welcome to {member.guild.name}!',
                 description=welcome_text,
-                user=member,
                 contributor_source=__name__,
+                footer=False,
             )
             embed.set_thumbnail(url=member.avatar.url if member.avatar else member.default_avatar.url)
             embed.set_footer(text=f'Member #{member.guild.member_count}')
+            self._add_getting_started(embed)
 
             # Generate welcome card if enabled
             if settings.welcome_card_enabled:
@@ -194,13 +205,14 @@ class Welcome(commands.Cog):
         embed = await success_embed(
             title=f'Welcome to {interaction.guild.name}!',
             description=welcome_text,
-            user=interaction.user,
             contributor_source=__name__,
+            footer=False,
         )
         embed.set_thumbnail(
             url=interaction.user.avatar.url if interaction.user.avatar else interaction.user.default_avatar.url
         )
         embed.set_footer(text=f'Member #{interaction.guild.member_count}')
+        self._add_getting_started(embed)
 
         avatar_bytes = await self._download_asset(
             interaction.user.avatar.url if interaction.user.avatar else interaction.user.default_avatar.url

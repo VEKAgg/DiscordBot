@@ -129,6 +129,7 @@ Owner decision 2026-12-13 (supersedes 2026-10-11/2026-11-22): **no bot feature i
 
 ## Notable subsystems
 
+- **Newcomer onboarding** — individual welcomes, raid batches and `/welcome test` point to `/help` in the existing embed without rewriting the welcome template or sending additional messages. `/help`, `!help` and `/commands` share a guide that lists member tips only for loaded commands with available modules. Keep directory search out of the guide while its server scoping is handled separately.
 - **Connections** — `/connect list` provides a private paginated inbox even if request DMs fail. Five-minute reviews use separate buttons from persistent DMs. Both use the recipient-checked transactional response.
 
 - **Honeypot** (`src/cogs/admin/honeypot.py`): trap channels that punish non-bot, non-webhook posters (`softban`/`ban`/`timeout`/`role`/`log`). Per-guild cooldown from `guild_settings.honeypot_cooldown_seconds`. Acts first (ban/softban purge server-side via `delete_message_seconds`, 0–7 days); timeout/role actions get a bounded bulk purge in the background. Members with Manage Messages/Administrator, the owner, and anyone at/above the bot's top role are exempt (logged as `exempt`). Channel config is cached in memory and not invalidated on external DB changes.
