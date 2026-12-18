@@ -389,7 +389,7 @@ class RPGManager(commands.Cog):
     # ============================================================
 
     async def _build_leaderboard_embed(self, guild: nextcord.Guild | None = None) -> nextcord.Embed | None:
-        """A server's auto-updating leaderboard: its all-time XP plus this month's activity there."""
+        """A server's auto-updating leaderboard: its all-time XP plus the last 30 days of activity there."""
         if guild is None:
             return None
         xp_data = await self._get_stat_leaderboard('points', None, limit=LEADERBOARD_TOP_N, guild_id=guild.id)
@@ -430,7 +430,7 @@ class RPGManager(commands.Cog):
                 name = member.display_name if member else f'User {uid}'
                 val = int(row.get('value') or 0)
                 stat_lines.append(f'{medals[i]} **{name}**: **{val:,}**' if i < 3 else f'`#{i + 1}` {name}: {val:,}')
-            embed.add_field(name=f'{title} (this month)', value='\n'.join(stat_lines), inline=False)
+            embed.add_field(name=f'{title} (past 30 days)', value='\n'.join(stat_lines), inline=False)
         embed.set_footer(text='Games, coding and streaming count only if this server enabled activity tracking')
         return embed
 

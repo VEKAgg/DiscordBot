@@ -115,19 +115,25 @@ class NetworkingService:
             recipient_id,
         )
 
-    async def get_requests_for_user(self, discord_id: str) -> list[dict]:
+    async def get_requests_for_user(self, discord_id: str, page: int = 1) -> list[dict]:
         user_id = await self._resolve_user_id(discord_id)
         return await db.fetch(
             """
-            SELECT r.*, u1.discord_id AS requester_discord_id, u2.discord_id AS recipient_discord_id,
-                   u1.id AS requester_user_id, u2.id AS recipient_user_id
-            FROM connection_requests r
+            WITH pending AS (
+                SELECT id, requester_id, recipient_id, message, created_at,
+                       row_number() OVER (PARTITION BY recipient_id = $1 ORDER BY created_at DESC, id DESC) AS position
+                FROM connection_requests
+                WHERE status = 'pending' AND (requester_id = $1 OR recipient_id = $1)
+            )
+            SELECT r.id, r.message, u1.discord_id AS requester_discord_id, u2.discord_id AS recipient_discord_id
+            FROM pending r
             JOIN users u1 ON r.requester_id = u1.id
             JOIN users u2 ON r.recipient_id = u2.id
-            WHERE r.requester_id = $1 OR r.recipient_id = $1
-            ORDER BY r.created_at DESC
+            WHERE r.position > $2 AND r.position <= $2 + 11
+            ORDER BY r.position
             """,
             user_id,
+            (page - 1) * 10,
         )
 
     async def create_request(self, from_user_id: str, to_user_id: str, message: str = '') -> int:
@@ -210,7 +216,7 @@ class NetworkingService:
             limit,
         )
 
-    async def get_connections(self, discord_id: str) -> list[dict]:
+    async def get_connections(self, discord_id: str, *, limit: int | None = None, offset: int = 0) -> list[dict]:
         user_id = await self._resolve_user_id(discord_id)
         return await db.fetch(
             """
@@ -219,9 +225,11 @@ class NetworkingService:
             LEFT JOIN users u1 ON c.user1_id = u1.id
             LEFT JOIN users u2 ON c.user2_id = u2.id
             WHERE c.user1_id = $1 OR c.user2_id = $1
-            ORDER BY c.connected_at DESC
+            ORDER BY c.connected_at DESC, c.user1_id, c.user2_id LIMIT $2 OFFSET $3
             """,
             user_id,
+            limit,
+            offset,
         )
 
     async def get_connection_count(self, discord_id: str) -> int:

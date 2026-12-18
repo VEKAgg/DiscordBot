@@ -854,9 +854,13 @@ async def test_concurrent_connections_reserve_and_accept_once(migrated_db, monke
     request_ids = [result for result in results if isinstance(result, int)]
     assert len(request_ids) == 1
     assert sum(isinstance(result, ValueError) for result in results) == 7
+    assert (await svc.get_requests_for_user('2718012'))[0]['id'] == request_ids[0]
+    assert not await svc.get_requests_for_user('2718012', 2)
     assert not await svc.respond_request(request_ids[0], '2718011', accept=True)
     responses = await asyncio.gather(*(svc.respond_request(request_ids[0], '2718012', accept=True) for _ in range(8)))
     assert sum(responses) == 1
+    assert not await svc.get_requests_for_user('2718012')
+    assert len(await svc.get_connections('2718012', limit=11)) == 1
     assert (
         await migrated_db.fetchval(
             'SELECT COUNT(*) FROM connections WHERE (user1_id = $1 AND user2_id = $2) OR (user1_id = $2 AND user2_id = $1)',
@@ -1331,3 +1335,30 @@ async def test_privacy_export_returns_only_the_members_rows(migrated_db):
         await migrated_db.execute('INSERT INTO connections (user1_id, user2_id) VALUES ($1, $2)', ids[a], ids[b])
     data = await privacy_service.export_member_data(880002, database=migrated_db)
     assert [(r['user1_id'], r['user2_id']) for r in data['connections']] == [(ids[880001], ids[880002])]
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_server_stats_rolling_windows(migrated_db, monkeypatch):
+    from src.cogs import stats
+
+    monkeypatch.setattr(stats, 'db', migrated_db)
+    assert not any((await stats.Stats._guild_activity(980001)).values())
+    await migrated_db.execute("""
+        INSERT INTO user_activity_daily (guild_id,user_id,activity_date,xp_earned,messages,voice_minutes)
+        SELECT guild, uid, (now() AT TIME ZONE 'UTC')::date - days, amount, amount, amount
+        FROM (VALUES (980001, 1, 0, 1), (980001, 1, 6, 2), (980001, 2, 7, 4),
+                     (980001, 2, 29, 8), (980001, 3, 30, 16), (980002, 4, 0, 32))
+            AS activity(guild,uid,days,amount)
+    """)
+    assert await stats.Stats._guild_activity(980001) == {
+        'active7': 1,
+        'active30': 2,
+        'messages7': 3,
+        'messages30': 15,
+        'messages': 31,
+        'voice7': 3,
+        'voice30': 15,
+        'voice': 31,
+        'leader': 2,
+        'xp': 12,
+    }

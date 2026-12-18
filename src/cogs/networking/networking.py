@@ -13,7 +13,7 @@ from src.services.networking_service import NetworkingService, normalize_skills
 from src.utils.embed_limits import bounded_items, clip_text
 from src.utils.embeds import error_embed, info_embed, success_embed
 from src.utils.outbound import outbound
-from src.utils.safety import safe_command, safe_send, safe_slash_command
+from src.utils.safety import DatabaseUnavailableError, safe_command, safe_send, safe_slash_command
 
 logger = logging.getLogger('VEKA.networking')
 
@@ -75,42 +75,16 @@ class ConnectionRequestView(nextcord.ui.View):
             )
             await interaction.response.edit_message(embed=embed, view=self)
             return
+        await interaction.response.defer()
         selected_id = str(selected_member.id)
 
         try:
             request_id = await self.svc.create_request(self.requester_id, selected_id, self.message)
-            embed = await success_embed(
-                title='Connection Request Recorded',
-                description=f'Your pending request to **{selected_member.display_name}** is recorded. DM delivery is not guaranteed.',
-                contributor_source=__name__,
-                user=interaction.user,
+        except DatabaseUnavailableError:
+            await interaction.followup.send(
+                'Could not confirm the request. Check `/connect list` before trying again.', ephemeral=True
             )
-            if self.message:
-                embed.add_field(name='Message', value=self.message, inline=False)
-            await interaction.response.edit_message(embed=embed, view=None)
-
-            notify = await info_embed(
-                title='New Connection Request',
-                description=f'{interaction.user.mention} would like to connect with you.',
-                contributor_source=__name__,
-                user=selected_member,
-            )
-            if self.message:
-                notify.add_field(name='Message', value=self.message, inline=False)
-            view = self.response_factory(
-                request_id=request_id,
-                requester_id=self.requester_id,
-                recipient_id=selected_id,
-                requester_name=interaction.user.display_name,
-                svc=self.svc,
-            )
-            try:
-                outcome = await outbound.dm(selected_member, kind='connection_request', embed=notify, view=view)
-                if not outcome.ok:
-                    view.stop()
-            except BaseException:
-                view.stop()
-                raise
+            return
         except ValueError as exc:
             embed = await error_embed(
                 title='Unable to Send Request',
@@ -118,7 +92,40 @@ class ConnectionRequestView(nextcord.ui.View):
                 contributor_source=__name__,
                 user=interaction.user,
             )
-            await interaction.response.edit_message(embed=embed, view=None)
+            await interaction.edit_original_message(embed=embed, view=None)
+            return
+        self.stop()
+        embed = await success_embed(
+            title='Connection Request Recorded',
+            description=f'Your pending request to **{selected_member.display_name}** is recorded. They can also respond privately via `/connect list`.',
+            contributor_source=__name__,
+            user=interaction.user,
+        )
+        if self.message:
+            embed.add_field(name='Message', value=self.message, inline=False)
+        await interaction.edit_original_message(embed=embed, view=None)
+        notify = await info_embed(
+            title='New Connection Request',
+            description=f'{interaction.user.mention} would like to connect with you.',
+            contributor_source=__name__,
+            user=selected_member,
+        )
+        if self.message:
+            notify.add_field(name='Message', value=self.message, inline=False)
+        view = self.response_factory(
+            request_id=request_id,
+            requester_id=self.requester_id,
+            recipient_id=selected_id,
+            requester_name=interaction.user.display_name,
+            svc=self.svc,
+        )
+        try:
+            outcome = await outbound.dm(selected_member, kind='connection_request', embed=notify, view=view)
+            if not outcome.ok:
+                view.stop()
+        except BaseException:
+            view.stop()
+            raise
 
     async def on_timeout(self):
         pass
@@ -132,7 +139,7 @@ async def _fetch_user(client, user_id: str) -> nextcord.User | None:
 
 
 class ConnectionResponseView(nextcord.ui.View):
-    """Accept/Decline buttons sent via DM for a connection request."""
+    """Accept/Decline buttons for a DM or a private inbox review."""
 
     def __init__(
         self,
@@ -185,9 +192,9 @@ class ConnectionResponseView(nextcord.ui.View):
                 contributor_source=__name__,
                 user=interaction.user,
             )
-            await interaction.edit_original_message(embed=embed, view=None)
+            await interaction.edit_original_message(content=None, embed=embed, view=None)
 
-            # Buttons are clicked in DMs, where interaction.guild is None — look the requester up globally.
+            # Buttons can be clicked in DMs, where interaction.guild is None — look the requester up globally.
             requester = await _fetch_user(interaction.client, self.requester_id)
             if requester:
                 try:
@@ -225,9 +232,9 @@ class ConnectionResponseView(nextcord.ui.View):
                 contributor_source=__name__,
                 user=interaction.user,
             )
-            await interaction.edit_original_message(embed=embed, view=None)
+            await interaction.edit_original_message(content=None, embed=embed, view=None)
 
-            # Buttons are clicked in DMs, where interaction.guild is None — look the requester up globally.
+            # Buttons can be clicked in DMs, where interaction.guild is None — look the requester up globally.
             requester = await _fetch_user(interaction.client, self.requester_id)
             if requester:
                 try:
@@ -246,6 +253,39 @@ class ConnectionResponseView(nextcord.ui.View):
                 await interaction.edit_original_message(
                     content='Unable to process this request right now. Please try again.', view=self
                 )
+
+
+class RequestReviewButton(nextcord.ui.Button):
+    def __init__(self, number: int, request: dict, cog: Networking):
+        super().__init__(label=f'Review {number}', style=nextcord.ButtonStyle.secondary)
+        self.request = request
+        self.cog = cog
+
+    async def callback(self, interaction: nextcord.Interaction):
+        req = self.request
+        if str(interaction.user.id) != req['recipient_discord_id']:
+            await interaction.response.send_message('Only the recipient can review this request.', ephemeral=True)
+            return
+        sender = req['requester_discord_id']
+
+        # Keep the short-lived review separate from the persistent DM buttons.
+        def forget_dm(_: ConnectionResponseView) -> None:
+            if dm := self.cog._response_views.get(req['id']):
+                dm.stop()
+
+        view = ConnectionResponseView(
+            req['id'], sender, req['recipient_discord_id'], f'<@{sender}>', self.cog.svc, on_finish=forget_dm
+        )
+        view.timeout = 300
+        for button in view.children:
+            if isinstance(button, nextcord.ui.Button):
+                button.custom_id = f'review:{interaction.id}:{button.custom_id}'
+        await interaction.response.send_message(
+            f'Connection request from <@{sender}>\n{req["message"] or "No message"}',
+            allowed_mentions=nextcord.AllowedMentions.none(),
+            ephemeral=True,
+            view=view,
+        )
 
 
 class Networking(commands.Cog):
@@ -606,53 +646,51 @@ class Networking(commands.Cog):
 
     @connect.subcommand(name='list', description='List your connection requests and accepted connections')
     @safe_slash_command(requires_db=True)
-    async def connect_list(self, interaction: nextcord.Interaction):
-        """View pending incoming/outgoing requests and accepted connections."""
-        requests = await self.svc.get_requests_for_user(str(interaction.user.id))
-        connections = await self.svc.get_connections(str(interaction.user.id))
-
-        pending_incoming = [
-            r for r in requests if r['recipient_discord_id'] == str(interaction.user.id) and r['status'] == 'pending'
-        ]
-        pending_outgoing = [
-            r for r in requests if r['requester_discord_id'] == str(interaction.user.id) and r['status'] == 'pending'
-        ]
-
+    async def connect_list(
+        self,
+        interaction: nextcord.Interaction,
+        page: int = nextcord.SlashOption(
+            description='Page of requests and connections', min_value=1, max_value=100000, default=1, required=False
+        ),
+    ):
+        await interaction.response.defer(ephemeral=True)
+        member = str(interaction.user.id)
+        requests = await self.svc.get_requests_for_user(member, page)
+        connections = await self.svc.get_connections(member, limit=11, offset=(page - 1) * 10)
+        incoming = [r for r in requests if r['recipient_discord_id'] == member]
+        outgoing = [r for r in requests if r['requester_discord_id'] == member]
+        instructions = ['Choose a number to review the full request and accept or decline it.'] if incoming else []
+        if max(len(incoming), len(outgoing), len(connections)) > 10:
+            instructions.append(f'More available with `/connect list page:{page + 1}`.')
+        if page > 1:
+            instructions.append(f'Previous page: `/connect list page:{page - 1}`.')
         embed = await info_embed(
-            title='Connection Status',
-            description='Overview of your pending and accepted networking connections.',
+            title=f'Connection Status · Page {page}',
+            description='\n'.join(instructions) or 'Your pending requests and accepted connections.',
             contributor_source=__name__,
             user=interaction.user,
         )
-
-        if pending_incoming:
-            incoming_text = '\n'.join(
-                f'• <@{req["requester_discord_id"]}> — {req["message"] or "No message"}'
-                for req in pending_incoming[:10]
-            )
-        else:
-            incoming_text = 'No pending incoming requests.'
-        embed.add_field(name='Pending Incoming', value=incoming_text, inline=False)
-
-        if pending_outgoing:
-            outgoing_text = '\n'.join(
-                f'• <@{req["recipient_discord_id"]}> — {req["message"] or "No message"}'
-                for req in pending_outgoing[:10]
-            )
-        else:
-            outgoing_text = 'No pending outgoing requests.'
-        embed.add_field(name='Pending Outgoing', value=outgoing_text, inline=False)
-
-        if connections:
-            connected_text = '\n'.join(
-                f'• <@{conn["user1_discord_id"] if conn["user1_discord_id"] != str(interaction.user.id) else conn["user2_discord_id"]}> — connected {conn.get("connected_at", "Unknown")}'
-                for conn in connections[:10]
-            )
-        else:
-            connected_text = 'No accepted connections yet.'
-        embed.add_field(name='Accepted Connections', value=connected_text, inline=False)
-
-        await safe_send(interaction, embed=embed, ephemeral=True)
+        for label, items, key in [
+            ('Incoming', incoming, 'requester_discord_id'),
+            ('Outgoing', outgoing, 'recipient_discord_id'),
+        ]:
+            lines = [
+                f'{i}. <@{req[key]}> — {clip_text(" ".join((req["message"] or "No message").split()), 68)}'
+                for i, req in enumerate(items[:10], 1)
+            ]
+            embed.add_field(name=f'Pending {label}', value='\n'.join(lines) or 'None on this page.', inline=False)
+        lines = [
+            f'• <@{c["user1_discord_id"] if c["user1_discord_id"] != member else c["user2_discord_id"]}> — connected {c["connected_at"]}'
+            for c in connections[:10]
+        ]
+        embed.add_field(name='Accepted Connections', value='\n'.join(lines) or 'None on this page.', inline=False)
+        if not incoming:
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+        view = nextcord.ui.View(timeout=300)
+        for i, request in enumerate(incoming[:10], 1):
+            view.add_item(RequestReviewButton(i, request, self))
+        await interaction.followup.send(embed=embed, ephemeral=True, view=view)
 
     # ==================== /profile set — Granular Subcommands ====================
 
@@ -869,7 +907,7 @@ class Networking(commands.Cog):
             request_id = await self.svc.create_request(str(ctx.author.id), str(member.id), message or '')
             embed = await success_embed(
                 title='Connection Request Recorded',
-                description=f'Your pending request to {member.display_name} is recorded. DM delivery is not guaranteed.',
+                description=f'Your pending request to {member.display_name} is recorded. They can also respond privately via `/connect list`.',
                 contributor_source=__name__,
                 user=ctx.author,
             )

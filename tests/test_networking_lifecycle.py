@@ -155,3 +155,51 @@ async def test_new_prefix_response_views_are_tracked_and_failed_delivery_release
         assert not cog._response_views and view.is_finished()
     cog.cog_unload()
     assert view.is_finished()
+
+
+async def test_private_inbox_review_without_dm(mock_bot, mock_interaction, monkeypatch):
+    cog = module.Networking(mock_bot)
+    member = mock_interaction.user
+    member.id = 456
+    mock_interaction.response.defer = AsyncMock()
+    requests = [dict(_request(i), requester_discord_id=str(10**19 + i), message='😀' * 500) for i in range(11)]
+    monkeypatch.setattr(cog.svc, 'get_requests_for_user', AsyncMock(return_value=requests))
+    monkeypatch.setattr(cog.svc, 'get_connections', AsyncMock(return_value=[]))
+    respond = AsyncMock(return_value=False)
+    monkeypatch.setattr(cog.svc, 'respond_request', respond)
+    await cast(Any, cog.connect_list.callback).__wrapped__(cog, mock_interaction, 1)
+    result = mock_interaction.followup.send.call_args.kwargs
+    assert result['ephemeral'] and 'page:2' in result['embed'].description
+    assert text_units(result['embed'].fields[0].value) <= 1024
+    assert len(result['view'].children) == 10
+    button = result['view'].children[0]
+    member.id = 999
+    await button.callback(mock_interaction)
+    assert 'view' not in mock_interaction.response.send_message.call_args.kwargs
+    member.id = 456
+    await button.callback(mock_interaction)
+    review = mock_interaction.response.send_message.call_args
+    assert review.kwargs['ephemeral'] and requests[0]['message'] in review.args[0]
+    await review.kwargs['view'].children[0].callback(mock_interaction)
+    respond.assert_awaited_once_with(0, '456', accept=True)
+
+
+async def test_picker_acknowledges_before_database_outage(mock_interaction, mock_guild, mock_member):
+    from unittest.mock import MagicMock
+
+    svc = MagicMock()
+    mock_interaction.response.defer = AsyncMock()
+
+    async def fail(*_args):
+        mock_interaction.response.defer.assert_awaited_once()
+        raise module.DatabaseUnavailableError('offline')
+
+    svc.create_request = fail
+    view = module.ConnectionRequestView(mock_guild, '555', '', svc)
+    mock_member.id, mock_member.bot = 777, False
+    mock_guild.get_member.return_value = mock_member
+    view.select = MagicMock()
+    view.select.values.members = [mock_member]
+    await view._select_callback(mock_interaction)
+    reply = mock_interaction.followup.send.call_args
+    assert reply.kwargs['ephemeral'] and '/connect list' in reply.args[0]

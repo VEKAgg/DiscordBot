@@ -334,23 +334,39 @@ class Stats(commands.Cog):
     # /serverstats — this server, from per-day rollups
     # ============================================================
 
-    async def _guild_activity(self, guild_id: int, days: int | None) -> dict:
-        """Sum this server's rollups over the last ``days`` UTC days (None = all time)."""
+    @staticmethod
+    async def _guild_activity(guild_id: int) -> dict:
+        """Read all periods and the monthly leader from one snapshot of this guild."""
         today = datetime.now(UTC).date()
-        since = today - timedelta(days=days - 1) if days else today.replace(year=2000, month=1, day=1)
         row = await db.fetch_one(
             """
-            SELECT COUNT(DISTINCT user_id) AS active_users,
-                   COALESCE(SUM(messages), 0) AS messages,
-                   COALESCE(SUM(voice_minutes), 0) AS voice,
-                   COALESCE(SUM(xp_earned), 0) AS xp
-            FROM user_activity_daily
-            WHERE guild_id = $1 AND activity_date >= $2
+            WITH members AS (
+                SELECT user_id,
+                       max(activity_date) AS last_day,
+                       sum(messages) FILTER (WHERE activity_date >= $2) AS messages7,
+                       sum(messages) FILTER (WHERE activity_date >= $3) AS messages30,
+                       sum(messages) AS messages,
+                       sum(voice_minutes) FILTER (WHERE activity_date >= $2) AS voice7,
+                       sum(voice_minutes) FILTER (WHERE activity_date >= $3) AS voice30,
+                       sum(voice_minutes) AS voice,
+                       sum(xp_earned) FILTER (WHERE activity_date >= $3) AS xp
+                FROM user_activity_daily WHERE guild_id = $1
+                GROUP BY user_id
+            )
+            SELECT count(*) FILTER (WHERE last_day >= $2) AS active7,
+                   count(*) FILTER (WHERE last_day >= $3) AS active30,
+                   coalesce(sum(messages7),0) AS messages7, coalesce(sum(messages30),0) AS messages30,
+                   coalesce(sum(messages),0) AS messages, coalesce(sum(voice7),0) AS voice7,
+                   coalesce(sum(voice30),0) AS voice30, coalesce(sum(voice),0) AS voice,
+                   (SELECT user_id FROM members WHERE xp > 0 ORDER BY xp DESC, user_id LIMIT 1) AS leader,
+                   coalesce(max(xp),0) AS xp
+            FROM members
             """,
             guild_id,
-            since,
+            today - timedelta(days=6),
+            today - timedelta(days=29),
         )
-        return dict(row) if row else {'active_users': 0, 'messages': 0, 'voice': 0, 'xp': 0}
+        return {key: int(value or 0) for key, value in row.items()}
 
     @nextcord.slash_command(name='serverstats', description="This server's activity overview")
     @safe_slash_command(requires_db=True)
@@ -361,27 +377,17 @@ class Stats(commands.Cog):
             await interaction.followup.send('This command can only be used in a server.')
             return
 
-        week = await self._guild_activity(guild.id, 7)
-        month = await self._guild_activity(guild.id, 30)
-        alltime = await self._guild_activity(guild.id, None)
-        top = await db.fetch_one(
-            """SELECT user_id, SUM(xp_earned) AS xp FROM user_activity_daily
-               WHERE guild_id = $1 AND activity_date >= $2
-               GROUP BY user_id ORDER BY xp DESC LIMIT 1""",
-            guild.id,
-            datetime.now(UTC).date() - timedelta(days=29),
-        )
-
+        stats = await self._guild_activity(guild.id)
         description = (
             f'\U0001f465 **Members**: {guild.member_count or 0:,} • active: '
-            f'{week["active_users"]} this week, {month["active_users"]} in 30 days\n\n'
-            f'\U0001f4ac **Messages**: {week["messages"]:,} (7d) • {month["messages"]:,} (30d) • '
-            f'{alltime["messages"]:,} (all time)\n'
-            f'\U0001f50a **Voice**: {_format_minutes(week["voice"])} (7d) • {_format_minutes(month["voice"])} '
-            f'(30d) • {_format_minutes(alltime["voice"])} (all time)\n'
+            f'{stats["active7"]} in 7 days, {stats["active30"]} in 30 days\n\n'
+            f'\U0001f4ac **Messages**: {stats["messages7"]:,} (7d) • {stats["messages30"]:,} (30d) • '
+            f'{stats["messages"]:,} (all time)\n'
+            f'\U0001f50a **Voice**: {_format_minutes(stats["voice7"])} (7d) • {_format_minutes(stats["voice30"])} '
+            f'(30d) • {_format_minutes(stats["voice"])} (all time)\n'
         )
-        if top and top['xp']:
-            description += f'\n\U0001f3c6 **Most active (30d)**: <@{top["user_id"]}> ({int(top["xp"]):,} XP)'
+        if stats['leader']:
+            description += f'\n\U0001f3c6 **Most active (30d)**: <@{stats["leader"]}> ({stats["xp"]:,} XP)'
         description += '\n\n*Counted since per-server tracking began; XP and levels themselves are global.*'
 
         embed = await success_embed(
