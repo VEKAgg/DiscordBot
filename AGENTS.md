@@ -129,6 +129,7 @@ Owner decision 2026-12-13 (supersedes 2026-10-11/2026-11-22): **no bot feature i
 
 ## Notable subsystems
 
+- **Newcomer onboarding** — individual welcomes, raid batches and `/welcome test` point to `/help` in the existing embed without rewriting the welcome template or sending additional messages. `/help`, `!help` and `/commands` share a guide that lists member tips only for loaded commands with available modules. Keep directory search out of the guide while its server scoping is handled separately.
 - **Connections** — `/connect list` provides a private paginated inbox even if request DMs fail. Five-minute reviews use separate buttons from persistent DMs. Both use the recipient-checked transactional response.
 - **Directory** — `/directory search` is private and gated by the guild's Networking module. Exact skill and timezone filters combine with AND. Only self-authored profiles of non-bot, non-pending members confirmed in the invoking guild's cache enter the query before pagination; there is no global fallback. Presence opt-out controls tracking, not directory visibility.
 
