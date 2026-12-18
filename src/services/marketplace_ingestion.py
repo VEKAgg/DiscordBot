@@ -101,8 +101,12 @@ class MarketplaceIngestion:
             # Same source serializes across tasks/processes before touching projection or bytes.
             await conn.execute('SELECT pg_advisory_xact_lock($1)', message_id)
             await conn.execute('SELECT pg_advisory_xact_lock($1)', author_id)
-            existing = await conn.fetchval('SELECT 1 FROM marketplace_core_sources WHERE listing_id=$1', listing_id)
-            if not existing:
+            existing = await conn.fetchrow(
+                'SELECT tombstone FROM marketplace_core_sources WHERE listing_id=$1', listing_id
+            )
+            if consent and existing and existing['tombstone']:
+                raise ValueError('This Discord source was deleted and cannot be submitted again.')
+            if existing is None:
                 count = await conn.fetchval(
                     'SELECT count(*) FROM marketplace_listings l JOIN users u ON u.id=l.seller_id WHERE u.discord_id=$1 '
                     "AND l.guild_id=$2 AND l.status IN ('active','pending_review','reserved')",
@@ -257,7 +261,23 @@ class MarketplaceIngestion:
             return []
         channels = available_channels(interaction)
         args = [interaction.guild.id, channels, str(interaction.user.id) if mine or listing_id else None]
-        sql = f'SELECT l.*,u.discord_id,c.name AS cat_name,c.emoji FROM marketplace_listings l JOIN users u ON u.id=l.seller_id LEFT JOIN marketplace_categories c ON c.id=l.category_id WHERE {READ_SCOPE}'
+        columns = 'l.*,u.discord_id,c.name AS cat_name,c.emoji'
+        joins = (
+            'marketplace_listings l JOIN users u ON u.id=l.seller_id'
+            ' LEFT JOIN marketplace_categories c ON c.id=l.category_id'
+        )
+        if mine or listing_id:
+            # The source's current revision, not an older failure or the existence of a core ID.
+            # The queue state is only loaded for the seller, within the same read scope.
+            columns += (
+                ',o.status AS sync_status,(o.error_code IS NOT NULL) AS sync_had_error,'
+                "o.body->>'source_state' AS sync_source_state,o.body#>>'{owner_action,action}' AS sync_action"
+            )
+            joins += (
+                ' LEFT JOIN marketplace_core_sources s ON s.listing_id=l.id AND u.discord_id=$3'
+                ' LEFT JOIN marketplace_core_outbox o ON o.listing_id=s.listing_id AND o.revision=s.revision'
+            )
+        sql = f'SELECT {columns} FROM {joins} WHERE {READ_SCOPE}'
         if mine:
             sql += ' AND u.discord_id=$3'
         if listing_id:

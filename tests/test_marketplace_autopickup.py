@@ -429,7 +429,7 @@ async def test_no_records_the_answer_and_deletes_the_prompt(monkeypatch, mock_bo
     await cog.on_interaction(_interaction(mock_interaction, 'no', 100))
     assert "answer='no'" in mock_db.execute.call_args.args[0]
     cog._delete_prompt.assert_awaited_once_with(channel, 555)
-    assert 'stays on Discord only' in mock_interaction.response.send_message.call_args.kwargs['content']
+    assert 'did not submit your post' in mock_interaction.response.send_message.call_args.kwargs['content']
 
 
 @pytest.mark.parametrize(('syndicated', 'audience'), [(True, 'public'), (False, 'community')])
@@ -462,6 +462,8 @@ async def test_yes_on_text_submits_with_the_binding_audience(
     assert cog._submit_message.await_args.kwargs == {'pickup': True}
     assert "answer='yes'" in mock_db.execute.call_args.args[0]
     cog._delete_prompt.assert_awaited_once_with(channel, 555)
+    reply = mock_interaction.response.send_message.call_args.kwargs
+    assert reply['ephemeral'] and '`MP100`' in reply['content'] and '/marketplace mylistings' in reply['content']
 
 
 async def test_yes_on_a_forum_thread_ingests_with_consent(monkeypatch, mock_bot, mock_db, mock_interaction):
@@ -531,7 +533,7 @@ async def test_answering_twice_is_refused(monkeypatch, mock_bot, mock_db, mock_i
     cog = Marketplace(mock_bot)
     cog._submit_message = AsyncMock()  # type: ignore[method-assign]
     await cog.on_interaction(_interaction(mock_interaction, 'yes', 100))
-    assert 'You already answered this one.' in mock_interaction.response.send_message.call_args.kwargs['content']
+    assert '/marketplace mylistings' in mock_interaction.response.send_message.call_args.kwargs['content']
     mock_interaction.response.defer.assert_not_awaited()
     cog._submit_message.assert_not_awaited()
 

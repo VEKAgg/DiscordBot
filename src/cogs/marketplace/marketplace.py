@@ -35,6 +35,76 @@ CURRENCY_CODES = 'AED|AUD|CAD|CHF|EGP|EUR|GBP|INR|MYR|PKR|QAR|SAR|SGD|USD|ZAR'
 CURRENCY_SYMBOLS = {'$': 'USD', '€': 'EUR', '£': 'GBP', '₹': 'INR'}
 PROMPT_PREFIX = 'mpc:'  # custom_id: mpc:<yes|no>:<message_id>
 PROMPT_MINUTES = 30
+CHECK_SUBMISSION = 'Check `/marketplace mylistings` here for its status.'
+RESUBMIT_POST = 'Use `/marketplace submit` in your original marketplace channel or forum post.'
+PUBLIC_OPTION = 'Allow anyone on VEKA to see it if published (default: not public)'
+
+
+def submission_queued(listing_id: str) -> str:
+    return (
+        f'Submission `{listing_id}` saved and queued to sync with VEKA. '
+        f'This does not confirm approval or publication. {CHECK_SUBMISSION}'
+    )
+
+
+def website_visible(row) -> bool:
+    expires = row['core_expires_at']
+    return (
+        row['sync_status'] in (None, 'sent')
+        and row['status'] in {'active', 'reserved'}
+        and row['core_moderation'] == 'approved'
+        and row['audience'] == 'public'
+        and row['core_visible']
+        and not row['is_expired']
+        and (expires is None or expires > datetime.now(UTC))
+    )
+
+
+def submission_status(row) -> tuple[str, str | None]:
+    sync_status = row['sync_status']
+    state, moderation = row['status'], row['core_moderation']
+    if sync_status == 'pending':
+        return (
+            'Sync delayed' if row['sync_had_error'] else 'Waiting to sync',
+            'The bot will retry automatically. Check back here rather than submitting again.',
+        )
+    if sync_status in {'blocked', 'dead'}:
+        if row['sync_source_state'] == 'active' and not row['sync_action'] and row['source'] in {'forum', 'text'}:
+            return (
+                'Sync unsuccessful',
+                f'Check the original post and its images, then submit the same post again. {RESUBMIT_POST} '
+                'If it still fails, ask a server admin for help with the listing ID.',
+            )
+        return 'Sync unsuccessful', 'Ask a server admin for help with the listing ID before creating another listing.'
+    if (
+        state in {'sold', 'withdrawn', 'expired', 'archived'}
+        or row['is_expired']
+        or (row['core_expires_at'] is not None and row['core_expires_at'] <= datetime.now(UTC))
+    ):
+        if state in {'sold', 'withdrawn', 'archived'}:
+            return state.capitalize(), None
+        return 'Expired', None
+    if moderation in {'rejected', 'removed'}:
+        return 'Not approved' if moderation == 'rejected' else 'Removed by moderation', (
+            'Ask a VEKA moderator for help with this listing. Resubmitting does not override a decision.'
+        )
+    if state == 'pending_review' or (sync_status == 'sent' and not row['core_version']):
+        return 'Waiting for VEKA status', 'Check back here after sync finishes.'
+    if row['audience'] == 'private' and row['source'] in {'forum', 'text'}:
+        return 'Private on VEKA', (
+            f'It isn’t shared. You can give consent again if your post is still active. {RESUBMIT_POST}'
+        )
+    if moderation == 'pending':
+        return 'Awaiting VEKA review', (
+            'No need to resubmit. Check back here, or sign in to VEKA with this Discord account linked and open Your listings.'
+        )
+    if website_visible(row):
+        return 'Public on VEKA (last sync)', None
+    if moderation == 'approved':
+        return 'Approved · not public on VEKA', (
+            'For your website copy, sign in to VEKA with this Discord account linked and open Your listings.'
+        )
+    return state.replace('_', ' ').capitalize(), None
 
 
 def discovery_words(text: str) -> tuple[str, ...]:
@@ -69,7 +139,10 @@ class Marketplace(commands.Cog):
     async def marketplace(self, interaction: nextcord.Interaction):
         await safe_send(
             interaction,
-            content='Post, submit, browse, view, mylistings, search, withdraw or bump. Publication requires core review and consent.',
+            content=(
+                'Use `/marketplace submit` for a Discord post or `/marketplace post` for a new listing. '
+                'Track it with `/marketplace mylistings`. VEKA applies channel sharing rules and moderation before publication.'
+            ),
             ephemeral=True,
         )
 
@@ -180,6 +253,8 @@ class Marketplace(commands.Cog):
                 starter = await thread.fetch_message(thread.id)
                 if starter.author.bot or starter.webhook_id is not None or thread.owner_id is None:
                     return
+                if consent and str(starter.author.id) != consent['actor_discord_id']:
+                    return
                 tags = {str(tag.id) for tag in thread.applied_tags}
                 category = next(
                     (m['category_id'] for m in binding.get('tag_categories', []) if m['tag_id'] in tags),
@@ -206,10 +281,11 @@ class Marketplace(commands.Cog):
                 if consent:
                     raise
             except (nextcord.Forbidden, ValueError):
-                # Incomplete media/source visibility must hide, not publish stale removed photos.
-                await self.ingestion.source_state(listing_id, 'unavailable')
                 if consent:
+                    # A failed manual attempt (e.g. stale consent or disallowed audience) is not a source edit.
                     raise
+                # Passive reconciliation must hide a source it can no longer capture.
+                await self.ingestion.source_state(listing_id, 'unavailable')
 
     async def _refresh_source(self, source):
         guild = self.bot.get_guild(source['guild_id'])
@@ -393,7 +469,7 @@ class Marketplace(commands.Cog):
         view = nextcord.ui.View(timeout=None)
         view.add_item(
             nextcord.ui.Button(
-                label='Yes, list it on veka.gg',
+                label='Yes, submit to VEKA',
                 style=nextcord.ButtonStyle.success,
                 custom_id=f'{PROMPT_PREFIX}{yes}:{message.id}',
             )
@@ -403,15 +479,15 @@ class Marketplace(commands.Cog):
                 label='No thanks', style=nextcord.ButtonStyle.secondary, custom_id=f'{PROMPT_PREFIX}no:{message.id}'
             )
         )
-        where = 'everyone on veka.gg' if public else 'VEKA members'
+        audience = 'It may be published for anyone on VEKA.' if public else 'This does not make it public on VEKA.'
         outcome = await outbound.send(
             message.channel,
             kind='marketplace_consent',
             dedupe_key=f'marketplace_consent:{message.id}',
             guild_id=guild_id,
             content=(
-                f'{message.author.mention}, want this listed on VEKA too, so {where} can see it? '
-                f'Only you can answer. Nothing is shared unless you tap yes. This goes away in {PROMPT_MINUTES} minutes.'
+                f'{message.author.mention}, submit this post to VEKA? {audience} '
+                f'Only you can consent. This prompt expires in {PROMPT_MINUTES} minutes.'
             ),
             view=view,
             allowed_mentions=nextcord.AllowedMentions(everyone=False, roles=False, users=[message.author]),
@@ -483,7 +559,10 @@ class Marketplace(commands.Cog):
             message_id,
         )
         if row is None or guild is None or guild.id != row['guild_id']:
-            await interaction.response.send_message(content='This question has expired.', ephemeral=True)
+            await interaction.response.send_message(
+                content=f'This prompt is no longer available. {RESUBMIT_POST}',
+                ephemeral=True,
+            )
             return
         if interaction.user.id != row['author_id']:
             await interaction.response.send_message(
@@ -491,7 +570,9 @@ class Marketplace(commands.Cog):
             )
             return
         if row['answer'] is not None:
-            await interaction.response.send_message(content='You already answered this one.', ephemeral=True)
+            await interaction.response.send_message(
+                content=f'You already answered this prompt. {CHECK_SUBMISSION}', ephemeral=True
+            )
             return
         await interaction.response.defer(ephemeral=True)
         channel = guild.get_channel_or_thread(row['channel_id'])
@@ -500,7 +581,9 @@ class Marketplace(commands.Cog):
                 "UPDATE marketplace_consent_prompts SET answer='no', answered_at=now() WHERE message_id=$1", message_id
             )
             await self._delete_prompt(channel, row['prompt_message_id'])
-            await safe_send(interaction, content='OK, it stays on Discord only.', ephemeral=True)
+            await safe_send(
+                interaction, content=f'This prompt did not submit your post. {CHECK_SUBMISSION}', ephemeral=True
+            )
             return
         try:
             if channel is None:
@@ -515,7 +598,7 @@ class Marketplace(commands.Cog):
             ):
                 raise ValueError('Marketplace pick-up is unavailable for this channel.')
             if audience == 'public' and binding.get('public_syndication_enabled') is not True:
-                raise ValueError('Sharing settings changed. This post was not submitted.')
+                raise ValueError(f'Public sharing is no longer available here. {RESUBMIT_POST}')
             consent = self.ingestion.consent(interaction, audience, binding['policy_version'])
             if row['source_kind'] == 'forum':
                 listing_id = await self._ingest_forum_thread(channel, consent=consent)
@@ -525,7 +608,7 @@ class Marketplace(commands.Cog):
                     raise ValueError('Only the person who posted this can choose.')
                 listing_id = await self._submit_message(message, consent, pickup=True)
             if not listing_id:
-                raise ValueError('That post could not be submitted. It may be closed or unavailable.')
+                raise ValueError('This attempt did not submit the post. Make sure your original post is still open.')
         except ValueError as exc:
             await safe_send(interaction, content=str(exc), ephemeral=True)
             return
@@ -537,18 +620,15 @@ class Marketplace(commands.Cog):
             )
             await safe_send(interaction, content=content, ephemeral=True)
             return
-        await db.execute(
-            "UPDATE marketplace_consent_prompts SET answer='yes', answered_at=now() WHERE message_id=$1", message_id
-        )
-        await self._delete_prompt(channel, row['prompt_message_id'])
-        await safe_send(
-            interaction,
-            content=(
-                'Your listing was queued for VEKA. Publication depends on review and channel settings. Edit your post to update it, '
-                'or delete it to take the listing down.'
-            ),
-            ephemeral=True,
-        )
+        # The submission already committed. A prompt bookkeeping failure must not report it as unsaved.
+        try:
+            await db.execute(
+                "UPDATE marketplace_consent_prompts SET answer='yes', answered_at=now() WHERE message_id=$1", message_id
+            )
+            await self._delete_prompt(channel, row['prompt_message_id'])
+        except DatabaseUnavailableError:
+            logger.warning('Marketplace submission saved but consent prompt could not be marked answered')
+        await safe_send(interaction, content=submission_queued(listing_id), ephemeral=True)
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild):
@@ -608,7 +688,7 @@ class Marketplace(commands.Cog):
         if source:
             await self.ingestion.source_state(source['listing_id'], 'deleted')
 
-    @marketplace.subcommand(name='post', description='Submit an item for review (not automatically public)')
+    @marketplace.subcommand(name='post', description='Create a listing and submit it to VEKA')
     @rate_limit('marketplace')
     @safe_slash_command(requires_db=True)
     async def mp_post(
@@ -652,7 +732,7 @@ class Marketplace(commands.Cog):
             )
             await safe_send(
                 interaction,
-                content=f'Listing `{listing_id}` queued for core review. It is not published yet.',
+                content=submission_queued(listing_id),
                 ephemeral=True,
             )
         except ValueError as exc:
@@ -702,37 +782,64 @@ class Marketplace(commands.Cog):
         )
         await interaction.response.send_autocomplete(dict(list(choices.items())[:25]))
 
-    @marketplace.subcommand(name='submit', description='Explicitly submit your own text-channel message for review')
+    @marketplace.subcommand(name='submit', description='Consent to share your own Discord marketplace post on VEKA')
     @rate_limit('marketplace')
     @safe_slash_command(requires_db=True)
-    async def mp_submit(self, interaction, message_id: str, public: bool = False):
+    async def mp_submit(
+        self,
+        interaction,
+        message_id: str | None = nextcord.SlashOption(
+            description='Your message ID (not needed in a forum post)', default=None
+        ),
+        public: bool = nextcord.SlashOption(description=PUBLIC_OPTION, default=False),
+    ):
         await interaction.response.defer(ephemeral=True)
         try:
-            if (
-                not interaction.guild
-                or not isinstance(interaction.channel, nextcord.TextChannel)
-                or not message_id.isdecimal()
-            ):
-                raise ValueError('Use this inside the bound text marketplace channel with your message ID.')
-            message = await interaction.channel.fetch_message(int(message_id))
-            if message.author.id != interaction.user.id or message.author.bot or message.webhook_id:
-                raise ValueError('You can submit only your own message.')
-            binding = await self.sync.binding(interaction.guild.id, interaction.channel.id)
-            if not binding or binding['mode'] != 'text':
-                raise ValueError('This is not a bound text marketplace channel.')
-            consent = self.ingestion.consent(
-                interaction, 'public' if public else 'community', binding['policy_version']
+            channel = interaction.channel
+            forum = isinstance(channel, nextcord.Thread) and isinstance(channel.parent, nextcord.ForumChannel)
+            if not interaction.guild or not (forum or isinstance(channel, nextcord.TextChannel)):
+                raise ValueError(RESUBMIT_POST)
+            perms = channel.permissions_for(interaction.user)
+            if not perms.view_channel or not perms.read_message_history:
+                raise ValueError('You need access to the original post and its message history.')
+            audience = 'public' if public else 'community'
+            binding = await self.sync.binding(interaction.guild.id, channel.parent_id if forum else channel.id)
+            if not binding or binding['mode'] != ('forum' if forum else 'text'):
+                raise ValueError(
+                    'Marketplace submissions are unavailable here. Ask a server admin to check the channel.'
+                )
+            if forum:
+                if channel.owner_id != interaction.user.id or (
+                    message_id is not None and message_id != str(channel.id)
+                ):
+                    raise ValueError('Run this inside your own forum post without a message ID.')
+                if channel.archived or channel.locked:
+                    raise ValueError('Only an open forum post can be submitted.')
+                consent = self.ingestion.consent(interaction, audience, binding['policy_version'])
+                # Same policy, author and opt-out checks as the consent button.
+                listing_id = await self._ingest_forum_thread(channel, consent=consent)
+            else:
+                if not message_id or not re.fullmatch(r'[0-9]{1,19}', message_id) or not 0 < int(message_id) < 2**63:
+                    raise ValueError(
+                        'Copy the message ID of your own post in this channel and run `/marketplace submit` with it.'
+                    )
+                message = await channel.fetch_message(int(message_id))
+                if message.author.id != interaction.user.id or message.author.bot or message.webhook_id:
+                    raise ValueError('You can submit only your own message.')
+                consent = self.ingestion.consent(interaction, audience, binding['policy_version'])
+                listing_id = await self._submit_message(message, consent)
+            if not listing_id:
+                raise ValueError('This attempt did not submit the post. Make sure your original post is still open.')
+            await safe_send(interaction, content=submission_queued(listing_id), ephemeral=True)
+        except ValueError as exc:
+            await safe_send(interaction, content=str(exc), ephemeral=True)
+        except nextcord.HTTPException as exc:
+            content = (
+                'The original message is not available here. Check the message ID and channel.'
+                if isinstance(exc, (nextcord.NotFound, nextcord.Forbidden))
+                else 'Discord could not load the original post right now. Try again shortly.'
             )
-            listing_id = await self._submit_message(message, consent)
-            await safe_send(
-                interaction,
-                content=f'`{listing_id}` submitted for review. Ordinary chat is never imported.',
-                ephemeral=True,
-            )
-        except (ValueError, nextcord.NotFound, nextcord.Forbidden) as exc:
-            await safe_send(
-                interaction, content=str(exc) if isinstance(exc, ValueError) else 'Message unavailable.', ephemeral=True
-            )
+            await safe_send(interaction, content=content, ephemeral=True)
 
     async def _submit_message(self, message, consent, *, pickup: bool = False):
         async with self._observation_lock:
@@ -792,7 +899,7 @@ class Marketplace(commands.Cog):
             return
         row = rows[0]
         embed = nextcord.Embed(title=clip_text(row['title'], 220), description=clip_text(row['description'], 3000))
-        if row['core_listing_id']:
+        if row['core_listing_id'] and website_visible(row):
             embed.url = 'https://veka.gg/marketplace/' + str(row['core_listing_id'])
             embed.add_field(
                 name='Seller and contact',
@@ -802,20 +909,25 @@ class Marketplace(commands.Cog):
         embed.add_field(
             name='Price', value=f'{row["price"]} {row["currency"]}' if row['price'] is not None else 'Ask seller'
         )
-        embed.add_field(name='State', value=f'{row["status"]} / {row["core_moderation"]}')
+        label, next_step = submission_status(row)
+        embed.add_field(name='Status', value=label)
+        if next_step and row['discord_id'] == str(interaction.user.id):
+            embed.add_field(name='Next step', value=next_step, inline=False)
         stored = await image_store.get(listing_id) if not row['image_missing'] else None
         if stored:
             embed.set_image(url='attachment://listing.webp')
         elif row['image_missing']:
             embed.add_field(
-                name='Images', value='Open the canonical VEKA listing for its current gallery.', inline=False
+                name='Images',
+                value='Open the VEKA listing for its gallery.' if embed.url else 'Images are not available here.',
+                inline=False,
             )
         await safe_send(interaction, embed=embed, file=stored.file() if stored else None, ephemeral=True)
 
     @marketplace.subcommand(name='mylistings', description='Your submissions in this server')
     @safe_slash_command(requires_db=True)
     async def mp_mylistings(self, interaction):
-        await self._show_rows(interaction, await self.ingestion.rows(interaction, mine=True))
+        await self._show_rows(interaction, await self.ingestion.rows(interaction, mine=True), mine=True)
 
     @marketplace.subcommand(name='withdraw', description='Withdraw your listing through core')
     @safe_slash_command(requires_db=True)
@@ -852,12 +964,23 @@ class Marketplace(commands.Cog):
             return
         await enhanced.search_slash(interaction, query)
 
-    async def _show_rows(self, interaction, rows):
-        embed = nextcord.Embed(title='Marketplace', description='No readable listings here.' if not rows else None)
+    async def _show_rows(self, interaction, rows, *, mine: bool = False):
+        if mine:
+            embed = nextcord.Embed(
+                title='Your marketplace listings',
+                description=(
+                    'Latest 10 readable submissions in this server. Use `/marketplace view` with the listing ID for details.'
+                    if rows
+                    else 'No submissions found in channels you can read in this server.'
+                ),
+            )
+        else:
+            embed = nextcord.Embed(title='Marketplace', description='No readable listings here.' if not rows else None)
         for row in rows[:10]:
+            label = submission_status(row)[0] if mine else row['status']
             embed.add_field(
                 name=clip_text(row['title'], 100),
-                value=f'`{row["id"]}` · {row["price"] if row["price"] is not None else "Ask seller"} {row["currency"]} · {row["status"]}',
+                value=f'`{row["id"]}` · {row["price"] if row["price"] is not None else "Ask seller"} {row["currency"]} · {label}',
                 inline=False,
             )
         await safe_send(interaction, embed=embed, ephemeral=True)
