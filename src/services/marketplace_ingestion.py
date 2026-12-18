@@ -68,6 +68,8 @@ class MarketplaceIngestion:
             raise ValueError('Choose an active category from this channel’s core taxonomy.')
         if consent and consent['audience'] == 'public' and not binding.get('public_syndication_enabled'):
             raise ValueError('Public syndication is not enabled for this channel.')
+        if consent and consent.get('policy_version') != binding['policy_version']:
+            raise ValueError('Marketplace policy changed. Please start a new submission.')
         title, description = validate_listing_text(title, description)
         listing_id = f'MP{message_id}'
         images = await image_store.prepare_attachments(listing_id, attachments)

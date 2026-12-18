@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import unicodedata
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -23,23 +24,34 @@ from src.services.marketplace_ingestion import MarketplaceIngestion
 from src.services.marketplace_service import validate_price
 from src.utils.embed_limits import clip_text
 from src.utils.outbound import outbound
-from src.utils.safety import bot_operator_only, safe_command, safe_send, safe_slash_command
+from src.utils.safety import DatabaseUnavailableError, bot_operator_only, safe_command, safe_send, safe_slash_command
 from src.utils.security import rate_limit
+from src.utils.ttlcache import TTLDict
 
 logger = logging.getLogger('VEKA.marketplace')
 
-# Channel names that suggest buying and selling. Pick-up is on by default: such channels are
-# connected automatically, the server's admins are told and can turn it off, and nothing
-# reaches veka.gg unless the poster taps "yes" under their own post.
-MARKET_NAME = re.compile(
-    r'(?<![a-z])(market|marketplace|buy|buying|sell|selling|trade|trading|classifieds?|shop|for-?sale|wts|wtb|swap|bazaar)(?![a-z])',
-    re.I,
-)
 # ISO codes core accepts (settings.Currencies), plus the symbols people type.
 CURRENCY_CODES = 'AED|AUD|CAD|CHF|EGP|EUR|GBP|INR|MYR|PKR|QAR|SAR|SGD|USD|ZAR'
 CURRENCY_SYMBOLS = {'$': 'USD', '€': 'EUR', '£': 'GBP', '₹': 'INR'}
 PROMPT_PREFIX = 'mpc:'  # custom_id: mpc:<yes|no>:<message_id>
 PROMPT_MINUTES = 30
+
+
+def discovery_words(text: str) -> tuple[str, ...]:
+    normalized = unicodedata.normalize('NFKC', text).casefold()
+    # Keep Unicode letters, combining marks and numbers. Punctuation (including Discord's
+    # hyphens and underscores) separates words; a multi-word term matches only as a phrase.
+    return tuple(''.join(c if unicodedata.category(c)[0] in 'LMN' else ' ' for c in normalized).split())
+
+
+def matches_discovery_terms(name: str, terms: tuple[tuple[str, ...], ...]) -> bool:
+    words = discovery_words(name)
+    return any(
+        words[start : start + len(term)] == term
+        for term in terms
+        if term
+        for start in range(len(words) - len(term) + 1)
+    )
 
 
 class Marketplace(commands.Cog):
@@ -48,7 +60,10 @@ class Marketplace(commands.Cog):
         self.sync = configured_sync()
         self.ingestion = MarketplaceIngestion(self.sync)
         self._ticks = 0
+        self._initial_discovery_done = False
         self._observation_lock = asyncio.Lock()
+        self._answer_locks = [asyncio.Lock() for _ in range(64)]
+        self._discovery_retry = TTLDict[int, bool](ttl=60)
 
     @nextcord.slash_command(name='marketplace', description='Community classifieds and explicit submissions')
     async def marketplace(self, interaction: nextcord.Interaction):
@@ -62,12 +77,11 @@ class Marketplace(commands.Cog):
         if not self.sync.client.configured:
             logger.warning('Marketplace core integration is unconfigured; submission/publication disabled')
             return
-        await self.sync.refresh_bindings()
         if not self.sync_loop.is_running():
             self.sync_loop.start()
-        for guild in self.bot.guilds:
-            await self.discover(guild)
-        # Bounded discovery only in explicitly bound forums. Known sources are reconciled too.
+
+    async def _scan_initial_forums(self):
+        # Bounded discovery only in bound forums. Known sources are reconciled separately.
         remaining = 100
         for guild in self.bot.guilds:
             for forum in (c for c in guild.channels if isinstance(c, nextcord.ForumChannel)):
@@ -90,10 +104,20 @@ class Marketplace(commands.Cog):
         self._ticks += 1
         try:
             await self.sync.apply_requests()
-            if tick % 6 == 0:
+            initial = not self._initial_discovery_done
+            if initial or tick % 6 == 0:
                 await self.sync.refresh_bindings()
-            if tick % 30 == 0:
-                await self.sync.refresh_communities()
+            if initial or tick % 30 == 0:
+                # Refresh discovery policy before scanning. On failure use the last valid cache (or no terms).
+                try:
+                    await self.sync.refresh_communities()
+                except CoreError as exc:
+                    logger.warning('Marketplace community settings unavailable (%s); using cached settings', exc.code)
+                for guild in self.bot.guilds:
+                    await self.discover(guild)
+                self._initial_discovery_done = True
+                if initial:
+                    await self._scan_initial_forums()
             for _ in range(3):
                 if not await self.sync.deliver_one():
                     break
@@ -118,7 +142,7 @@ class Marketplace(commands.Cog):
         # Dollar signs mean USD; INR/AED must be explicit. Never guess model numbers.
         codes = CURRENCY_CODES
         pattern = (
-            rf'(?:(?<!\w)({codes})\s*|([$€£₹])\s*)([0-9]+(?:,[0-9]{{3}})*(?:\.[0-9]{{1,2}})?)(?![0-9.,eE])'
+            rf'(?:(?<!\w)({codes})\s*|([$€£₹])\s*)([0-9]+(?:,[0-9]{{3}})*(?:\.[0-9]{{1,2}})?)(?![0-9]|[.,][0-9]|[eE][+-]?[0-9])'
             rf'|(?<![0-9A-Za-z.,])([0-9]+(?:,[0-9]{{3}})*(?:\.[0-9]{{1,2}})?)\s*((?:{codes})\b|[$€£₹])'
         )
         match = re.search(pattern, name, re.I) or re.search(pattern, content, re.I)
@@ -137,6 +161,13 @@ class Marketplace(commands.Cog):
             if not await guild_modules_service.enabled(thread.guild.id, 'marketplace'):
                 return
             binding = await self.sync.binding(thread.guild.id, thread.parent_id)
+            if consent and (
+                not self._can_offer_pickup(binding, 'forum')
+                or await self.sync.has_pickup_optout(
+                    thread.guild.id, thread.parent_id, public=consent['audience'] == 'public'
+                )
+            ):
+                raise ValueError('Marketplace pick-up is unavailable for this channel.')
             if not binding or binding['mode'] != 'forum':
                 return
             if await db.fetchval('SELECT 1 FROM marketplace_core_publications WHERE message_id=$1', thread.id):
@@ -155,7 +186,7 @@ class Marketplace(commands.Cog):
                     binding.get('default_category_id'),
                 )
                 price, currency = self._price(thread.name, starter.content)
-                await self.ingestion.save(
+                return await self.ingestion.save(
                     guild_id=thread.guild.id,
                     channel_id=thread.parent_id,
                     message_id=thread.id,
@@ -172,9 +203,13 @@ class Marketplace(commands.Cog):
                 )
             except nextcord.NotFound:
                 await self.ingestion.source_state(listing_id, 'deleted')
+                if consent:
+                    raise
             except (nextcord.Forbidden, ValueError):
                 # Incomplete media/source visibility must hide, not publish stale removed photos.
                 await self.ingestion.source_state(listing_id, 'unavailable')
+                if consent:
+                    raise
 
     async def _refresh_source(self, source):
         guild = self.bot.get_guild(source['guild_id'])
@@ -215,46 +250,63 @@ class Marketplace(commands.Cog):
 
     @commands.Cog.listener()
     async def on_thread_create(self, thread):
-        await self._ingest_forum_thread(thread)
         if isinstance(thread.parent, nextcord.ForumChannel):
             try:
                 starter = await thread.fetch_message(thread.id)
-            except (nextcord.NotFound, nextcord.Forbidden, nextcord.HTTPException):
+            except nextcord.HTTPException:
                 return
             await self._prompt(starter, 'forum', thread.parent_id)
+        await self._ingest_forum_thread(thread)
 
     # Pick-up -------------------------------------------------------------------------------
 
-    def _candidates(self, guild, configured: int | None):
+    def _candidates(self, guild, configured: int | None, terms: tuple[tuple[str, ...], ...], only=None):
         me = guild.me
-        for channel in guild.channels:
+        for channel in guild.channels if only is None else (only,):
             if not isinstance(channel, (nextcord.TextChannel, nextcord.ForumChannel)):
                 continue
-            if channel.id != configured and not MARKET_NAME.search(channel.name):
+            if channel.id != configured and not matches_discovery_terms(channel.name, terms):
                 continue
             perms = channel.permissions_for(me) if me else None
-            if perms and perms.view_channel and perms.read_message_history and perms.send_messages:
+            if (
+                perms
+                and perms.view_channel
+                and perms.read_message_history
+                and perms.send_messages
+                and (not isinstance(channel, nextcord.ForumChannel) or perms.send_messages_in_threads)
+            ):
                 yield channel
 
-    async def discover(self, guild, *, announce: bool = True) -> list:
+    async def discover(self, guild, *, announce: bool = True, only=None) -> list:
         """Connect the server's buying-and-selling channels (on by default) and tell its admins.
 
         A channel core already knows is never touched: an admin may have turned it off."""
         if not self.sync.client.configured or not await guild_modules_service.enabled(guild.id, 'marketplace'):
             return []
         settings = await guild_settings_service.get_settings(guild.id)
+        terms = tuple(map(discovery_words, await self.sync.discovery_terms()))
         created = []
-        for channel in self._candidates(guild, settings.marketplace_channel_id):
-            if await self.sync.known(guild.id, channel.id):
+        registered = False
+        for channel in self._candidates(guild, settings.marketplace_channel_id, terms, only):
+            if channel.id in self._discovery_retry or await self.sync.known(guild.id, channel.id):
                 continue
+            if await self.sync.has_pickup_optout(guild.id, channel.id):
+                continue
+            if channel.id in self._discovery_retry:
+                continue
+            self._discovery_retry[channel.id] = True
             mode = 'forum' if isinstance(channel, nextcord.ForumChannel) else 'text'
             try:
                 if await self.sync.register_channel(guild.id, channel.id, mode, auto=True):
                     created.append(channel)
+                registered = True  # An existing binding may just be missing from the local cache.
             except CoreError as exc:
-                logger.warning('Could not connect a marketplace channel in guild %s (%s)', guild.id, exc.code)
-                break
-        if created:
+                logger.warning(
+                    'Marketplace binding failed for guild %s channel %s (%s)', guild.id, channel.id, exc.code
+                )
+                if exc.status in {401, 403, 429} or exc.status >= 500:
+                    break
+        if registered:
             await self.sync.refresh_bindings()
             # Before the first-run notice, that notice lists every channel; afterwards each new one gets its own.
             if announce and await feature_notices.already_sent(guild.id, feature_notices.DEFAULTS_NOTICE):
@@ -293,14 +345,38 @@ class Marketplace(commands.Cog):
         first = message.content.splitlines()[0] if message.content else ''
         return self._price(first, message.content)[0] is not None
 
+    @staticmethod
+    def _can_offer_pickup(binding, kind: str) -> bool:
+        return bool(binding and binding['mode'] == kind and binding.get('publication_enabled') is True)
+
     async def _prompt(self, message, kind: str, binding_channel_id: int):
-        """Ask the poster, once, whether to show their post on veka.gg. Nothing is stored before they agree."""
-        if message.guild is None or message.author.bot or message.webhook_id is not None:
+        """Ask for consent once per post; persist only delivery metadata, not the post."""
+        if (
+            not self.sync.client.configured
+            or message.guild is None
+            or message.author.bot
+            or message.webhook_id is not None
+        ):
             return
-        if not await guild_modules_service.enabled(message.guild.id, 'marketplace'):
+        guild_id = message.guild.id
+        if not await guild_modules_service.enabled(guild_id, 'marketplace'):
             return
-        binding = await self.sync.binding(message.guild.id, binding_channel_id)
-        if not binding or binding['mode'] != kind:
+        try:
+            binding = await self.sync.binding(guild_id, binding_channel_id)
+            if binding is None:
+                channel = message.channel if kind == 'text' else message.channel.parent
+                if isinstance(channel, (nextcord.TextChannel, nextcord.ForumChannel)):
+                    await self.discover(message.guild, only=channel)
+                    binding = await self.sync.binding(guild_id, binding_channel_id)
+        except CoreError as exc:
+            logger.warning(
+                'Marketplace binding unavailable for guild %s channel %s (%s)', guild_id, binding_channel_id, exc.code
+            )
+            return
+        if not self._can_offer_pickup(binding, kind):
+            return
+        public = binding.get('public_syndication_enabled') is True
+        if await self.sync.has_pickup_optout(guild_id, binding_channel_id, public=public):
             return
         inserted = await db.fetchval(
             'INSERT INTO marketplace_consent_prompts (message_id, guild_id, channel_id, author_id, source_kind) '
@@ -313,12 +389,13 @@ class Marketplace(commands.Cog):
         )
         if not inserted:
             return
+        yes = 'yes-public' if public else 'yes'
         view = nextcord.ui.View(timeout=None)
         view.add_item(
             nextcord.ui.Button(
                 label='Yes, list it on veka.gg',
                 style=nextcord.ButtonStyle.success,
-                custom_id=f'{PROMPT_PREFIX}yes:{message.id}',
+                custom_id=f'{PROMPT_PREFIX}{yes}:{message.id}',
             )
         )
         view.add_item(
@@ -326,11 +403,12 @@ class Marketplace(commands.Cog):
                 label='No thanks', style=nextcord.ButtonStyle.secondary, custom_id=f'{PROMPT_PREFIX}no:{message.id}'
             )
         )
-        where = 'everyone on veka.gg' if binding.get('public_syndication_enabled') else 'VEKA members'
+        where = 'everyone on veka.gg' if public else 'VEKA members'
         outcome = await outbound.send(
             message.channel,
             kind='marketplace_consent',
-            guild_id=message.guild.id,
+            dedupe_key=f'marketplace_consent:{message.id}',
+            guild_id=guild_id,
             content=(
                 f'{message.author.mention}, want this listed on VEKA too, so {where} can see it? '
                 f'Only you can answer. Nothing is shared unless you tap yes. This goes away in {PROMPT_MINUTES} minutes.'
@@ -344,6 +422,14 @@ class Marketplace(commands.Cog):
                 'UPDATE marketplace_consent_prompts SET prompt_message_id=$2 WHERE message_id=$1',
                 message.id,
                 outcome.message.id,
+            )
+        else:
+            logger.warning(
+                'Marketplace prompt not sent in guild %s channel %s (%s)', guild_id, binding_channel_id, outcome.status
+            )
+            await db.execute(
+                'DELETE FROM marketplace_consent_prompts WHERE message_id=$1 AND prompt_message_id IS NULL AND answer IS NULL',
+                message.id,
             )
 
     async def _delete_prompt(self, channel, prompt_message_id: int | None):
@@ -379,8 +465,24 @@ class Marketplace(commands.Cog):
             message_id = int(raw)
         except ValueError:
             return
-        row = await db.fetch_one('SELECT * FROM marketplace_consent_prompts WHERE message_id=$1', message_id)
-        if row is None:
+        if answer not in {'yes', 'yes-public', 'no'}:
+            return
+        async with self._answer_locks[message_id % len(self._answer_locks)]:
+            try:
+                await self._answer_prompt(interaction, message_id, answer)
+            except (DatabaseUnavailableError, CoreError):
+                await safe_send(
+                    interaction, content='Marketplace is temporarily unavailable. Please try again.', ephemeral=True
+                )
+
+    async def _answer_prompt(self, interaction, message_id: int, answer: str):
+        guild = interaction.guild
+        row = await db.fetch_one(
+            'SELECT * FROM marketplace_consent_prompts WHERE message_id=$1 '
+            f"AND created_at >= now() - interval '{PROMPT_MINUTES} minutes'",
+            message_id,
+        )
+        if row is None or guild is None or guild.id != row['guild_id']:
             await interaction.response.send_message(content='This question has expired.', ephemeral=True)
             return
         if interaction.user.id != row['author_id']:
@@ -392,8 +494,7 @@ class Marketplace(commands.Cog):
             await interaction.response.send_message(content='You already answered this one.', ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
-        guild = interaction.guild
-        channel = guild.get_channel_or_thread(row['channel_id']) if guild else None
+        channel = guild.get_channel_or_thread(row['channel_id'])
         if answer == 'no':
             await db.execute(
                 "UPDATE marketplace_consent_prompts SET answer='no', answered_at=now() WHERE message_id=$1", message_id
@@ -406,16 +507,35 @@ class Marketplace(commands.Cog):
                 raise ValueError('That post is no longer available.')
             binding_channel = channel.parent_id if row['source_kind'] == 'forum' else channel.id
             binding = await self.sync.binding(guild.id, binding_channel)
-            if not binding:
-                raise ValueError('Marketplace pick-up has been turned off for this channel.')
-            audience = 'public' if binding.get('public_syndication_enabled') else 'community'
+            audience = 'public' if answer == 'yes-public' else 'community'
+            if (
+                not await guild_modules_service.enabled(guild.id, 'marketplace')
+                or not self._can_offer_pickup(binding, row['source_kind'])
+                or await self.sync.has_pickup_optout(guild.id, binding_channel, public=audience == 'public')
+            ):
+                raise ValueError('Marketplace pick-up is unavailable for this channel.')
+            if audience == 'public' and binding.get('public_syndication_enabled') is not True:
+                raise ValueError('Sharing settings changed. This post was not submitted.')
             consent = self.ingestion.consent(interaction, audience, binding['policy_version'])
             if row['source_kind'] == 'forum':
-                await self._ingest_forum_thread(channel, consent=consent)
+                listing_id = await self._ingest_forum_thread(channel, consent=consent)
             else:
-                await self._submit_message(await channel.fetch_message(message_id), consent)
-        except (ValueError, nextcord.NotFound, nextcord.Forbidden) as exc:
-            await safe_send(interaction, content=str(exc) or 'That post is no longer available.', ephemeral=True)
+                message = await channel.fetch_message(message_id)
+                if message.author.id != row['author_id']:
+                    raise ValueError('Only the person who posted this can choose.')
+                listing_id = await self._submit_message(message, consent, pickup=True)
+            if not listing_id:
+                raise ValueError('That post could not be submitted. It may be closed or unavailable.')
+        except ValueError as exc:
+            await safe_send(interaction, content=str(exc), ephemeral=True)
+            return
+        except nextcord.HTTPException as exc:
+            content = (
+                'That post is no longer available.'
+                if isinstance(exc, (nextcord.NotFound, nextcord.Forbidden))
+                else 'Discord is temporarily unavailable. Please try again.'
+            )
+            await safe_send(interaction, content=content, ephemeral=True)
             return
         await db.execute(
             "UPDATE marketplace_consent_prompts SET answer='yes', answered_at=now() WHERE message_id=$1", message_id
@@ -424,20 +544,23 @@ class Marketplace(commands.Cog):
         await safe_send(
             interaction,
             content=(
-                'Done. Your listing will be on VEKA within a minute. Edit your post here to update it, '
+                'Your listing was queued for VEKA. Publication depends on review and channel settings. Edit your post to update it, '
                 'or delete it to take the listing down.'
             ),
             ephemeral=True,
         )
 
     @commands.Cog.listener()
-    async def on_guild_channel_create(self, channel):
-        await self.discover(channel.guild)
+    async def on_guild_join(self, guild):
+        await self.discover(guild)
 
     @commands.Cog.listener()
-    async def on_guild_channel_update(self, before, after):
-        if before.name != after.name:
-            await self.discover(after.guild)
+    async def on_guild_channel_create(self, channel):
+        await self.discover(channel.guild, only=channel)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_update(self, _before, after):
+        await self.discover(after.guild, only=after)
 
     @commands.Cog.listener()
     async def on_thread_update(self, before, after):
@@ -459,7 +582,9 @@ class Marketplace(commands.Cog):
             return
         # Forum starter fallback.
         if isinstance(message.channel, nextcord.Thread) and message.id == message.channel.id:
-            await self._ingest_forum_thread(message.channel)
+            if isinstance(message.channel.parent, nextcord.ForumChannel):
+                await self._prompt(message, 'forum', message.channel.parent_id)
+                await self._ingest_forum_thread(message.channel)
             return
         # Connected text channel: a post that looks like a listing gets the consent question.
         # Nothing is collected unless its author taps yes; other chat is never collected.
@@ -493,7 +618,7 @@ class Marketplace(commands.Cog):
         price: str,
         category: str,
         # Discord rejects the whole /marketplace command when a required option follows an optional one.
-        currency: str = nextcord.SlashOption(choices=['USD', 'AED', 'INR']),
+        currency: str = nextcord.SlashOption(description='Currency code for the price', required=True),
         description: str = '',
         public: bool = False,
         image: nextcord.Attachment | None = None,
@@ -503,6 +628,9 @@ class Marketplace(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True)
         try:
+            currency = currency.strip().upper()
+            if currency not in await self.sync.currencies():
+                raise ValueError('Choose a currency currently supported by VEKA (see autocomplete).')
             channel, binding = await self._destination(interaction)
             if channel is None or binding is None:
                 raise ValueError('Choose a readable, writable marketplace channel with an enabled core binding.')
@@ -551,6 +679,15 @@ class Marketplace(commands.Cog):
                 return channel, binding
         return None, None
 
+    @mp_post.on_autocomplete('currency')
+    async def currency_autocomplete(self, interaction, currency: str):
+        try:
+            codes = await self.sync.currencies()
+        except (DatabaseUnavailableError, CoreError):
+            codes = ()
+        prefix = currency.strip().upper()
+        await interaction.response.send_autocomplete([code for code in codes if code.startswith(prefix)][:25])
+
     @mp_post.on_autocomplete('category')
     async def category_autocomplete(self, interaction, category: str):
         _, binding = await self._destination(interaction)
@@ -597,7 +734,7 @@ class Marketplace(commands.Cog):
                 interaction, content=str(exc) if isinstance(exc, ValueError) else 'Message unavailable.', ephemeral=True
             )
 
-    async def _submit_message(self, message, consent):
+    async def _submit_message(self, message, consent, *, pickup: bool = False):
         async with self._observation_lock:
             binding = await self.sync.binding(message.guild.id, message.channel.id)
             if (
@@ -606,11 +743,20 @@ class Marketplace(commands.Cog):
                 or not await guild_modules_service.enabled(message.guild.id, 'marketplace')
             ):
                 raise ValueError('Text submissions are disabled here.')
+            if pickup and (
+                not self._can_offer_pickup(binding, 'text')
+                or await self.sync.has_pickup_optout(
+                    message.guild.id, message.channel.id, public=consent['audience'] == 'public'
+                )
+            ):
+                raise ValueError('Marketplace pick-up is unavailable for this channel.')
             if message.author.bot or message.webhook_id:
                 raise ValueError('Bot/webhook messages are not submissions.')
             # The /submit interaction is the explicit confirmation, not passive scraping.
             # Reconciliation only ever calls this for already-persisted submitted source IDs.
-            title = message.content.splitlines()[0][:100] if message.content else ''
+            title = clip_text(message.content.strip().partition('\n')[0], 100)
+            if len(title) < 3 and any((a.content_type or '').startswith('image/') for a in message.attachments):
+                title = 'Discord marketplace listing'
             price, currency = self._price(title, message.content)
             return await self.ingestion.save(
                 guild_id=message.guild.id,

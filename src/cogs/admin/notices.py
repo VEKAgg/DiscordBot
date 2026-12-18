@@ -45,10 +45,14 @@ class FeatureNotices(commands.Cog):
         marketplace = self.bot.get_cog('Marketplace')
         channels: list = []
         if marketplace is not None and await guild_modules_service.enabled(guild.id, 'marketplace'):
-            await marketplace.discover(guild, announce=False)
+            # The marketplace worker owns discovery; notices only read the cached bindings.
             for binding in await marketplace.sync.guild_bindings(guild.id):
                 channel = guild.get_channel(int(binding['channel_id']))
-                if channel is not None and binding.get('enabled') is True:
+                if (
+                    channel is not None
+                    and binding.get('enabled') is True
+                    and binding.get('publication_enabled') is True
+                ):
                     channels.append(channel)
         settings = await guild_settings_service.get_settings(guild.id)
 
