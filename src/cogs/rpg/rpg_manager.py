@@ -6,7 +6,6 @@ multipliers, manages dynamic activity roles, and maintains a leaderboard.
 """
 
 import logging
-import math
 import time
 from datetime import UTC, date, datetime, timedelta, timezone
 from datetime import time as dt_time
@@ -39,6 +38,7 @@ from src.services.activity_service import Award
 from src.services.guild_settings_service import guild_settings_service
 from src.utils.embeds import alert_embed, info_embed, success_embed
 from src.utils.http import get_session
+from src.utils.level_progress import LevelProgress
 from src.utils.outbound import SendStatus, outbound
 from src.utils.roles import punitive_role_problem
 from src.utils.safety import manage_guild_only, safe_send, safe_slash_command
@@ -156,34 +156,10 @@ class PaginationView(nextcord.ui.View):
                 pass
 
 
-def calculate_level(points: int) -> int:
-    """Calculate level from total points using sqrt-based formula."""
-    if points <= 0:
-        return 0
-    return int(math.sqrt(points / 100))
-
-
-def points_to_next_level(points: int) -> int:
-    """Calculate points needed to reach the next level."""
-    current_level = calculate_level(points)
-    next_level_points = (current_level + 1) ** 2 * 100
-    return max(0, next_level_points - points)
-
-
-def _progress_bar(points: int, width: int = 12) -> str:
-    """Build a visual progress bar with percentage to the next level."""
-    current_level = calculate_level(points)
-    level_start = current_level**2 * 100
-    next_level = (current_level + 1) ** 2 * 100
-    if next_level == level_start:
-        filled = width
-        pct = 100.0
-    else:
-        progress = (points - level_start) / (next_level - level_start)
-        filled = int(progress * width)
-        pct = progress * 100
-    bar = '\u2588' * filled + '\u2591' * (width - filled)
-    return f'{bar} {pct:.1f}%'
+def _progress_description(progress: LevelProgress) -> str:
+    filled = progress.filled(12)
+    bar = '\u2588' * filled + '\u2591' * (12 - filled)
+    return f'{progress.progress_text}\n{bar} **{progress.remaining_text}**'
 
 
 def _sparkline(values: list[int], width: int = 7) -> str:
@@ -201,8 +177,15 @@ def _sparkline(values: list[int], width: int = 7) -> str:
     return f'[{bars}]'
 
 
+def _current_streak(row: dict, today: date) -> int:
+    """Stored streaks remain valid through the UTC day after their last qualifying activity."""
+    if row.get('last_streak_date') in (today, today - timedelta(days=1)):
+        return row.get('current_streak') or 0
+    return 0
+
+
 def _streak_multiplier(streak: int) -> float:
-    """Return XP multiplier based on current streak length."""
+    """Current streak tier; a qualifying award can extend the streak before applying it."""
     if streak >= 30:
         return 2.0
     if streak >= 7:
@@ -340,17 +323,28 @@ class RPGManager(commands.Cog):
         except Exception as exc:
             logger.warning('Failed to award %s to user %s: %s', metric, member.id, type(exc).__name__)
 
-    async def _get_user_rank(self, user_id: int, guild_id: int | None = None) -> int | None:
-        """XP rank (1-indexed): in ``guild_id`` from that server's activity, else across all servers."""
+    async def _global_rank_status(self, user_id: int) -> tuple[LevelProgress, int | None, int]:
+        """Read total XP, competition rank, and the streak from one database snapshot."""
+        row = await db.fetch_one(
+            """
+            SELECT member.points, member.current_streak, member.last_streak_date,
+                   CASE WHEN member.points > 0 THEN
+                       (SELECT COUNT(*) + 1 FROM users WHERE points > member.points)
+                   END AS rank
+            FROM users member WHERE member.discord_id = $1
+            """,
+            str(user_id),
+        )
+        status = dict(row) if row else {}
+        return (
+            LevelProgress(status.get('points') or 0),
+            status.get('rank'),
+            _current_streak(status, datetime.now(UTC).date()),
+        )
+
+    async def _get_server_rank(self, user_id: int, guild_id: int) -> int | None:
+        """XP rank (1-indexed) from this server's activity."""
         try:
-            if guild_id is None:
-                return await db.fetchval(
-                    """
-                    SELECT COUNT(*) + 1 FROM users
-                    WHERE points > (SELECT COALESCE(points, 0) FROM users WHERE discord_id = $1)
-                    """,
-                    str(user_id),
-                )
             return await db.fetchval(
                 """
                 WITH totals AS (
@@ -1067,7 +1061,7 @@ class RPGManager(commands.Cog):
         row = await db.fetch_one(f'SELECT {columns} FROM users WHERE discord_id = $1', str(user_id))
         return dict(row) if row else None
 
-    @nextcord.slash_command(name='level', description='Check your level, XP, and rank')
+    @nextcord.slash_command(name='level', description='Check level progress, total XP and rank across all servers')
     @safe_slash_command(requires_db=True)
     async def level_command(
         self,
@@ -1078,10 +1072,7 @@ class RPGManager(commands.Cog):
     ):
         """Show level, XP and global rank for yourself or another user."""
         target = user or interaction.user
-        row = await self._user_row(target.id, 'points, level') or {}
-        points = row.get('points') or 0
-        level = calculate_level(points)
-        rank = await self._get_user_rank(target.id) if points else None
+        progress, rank, _ = await self._global_rank_status(target.id)
 
         rank_icon = '\U0001f3c5'
         if rank and rank <= 3:
@@ -1091,11 +1082,10 @@ class RPGManager(commands.Cog):
 
         description = (
             f'{rank_icon} **{target.display_name}**\n\n'
-            f'**Level**: {level}\n'
-            f'**XP**: {points:,}\n'
-            f'**Rank** (all servers): {f"#{rank}" if rank else "Unranked"}\n\n'
-            f'{_progress_bar(points)}\n'
-            f'`{points_to_next_level(points):,} XP to next level`'
+            '**Across all servers**\n'
+            f'**Level {progress.level:,}** · **{progress.total_xp:,} total XP**\n'
+            f'**Rank**: {f"#{rank}" if rank else "Unranked"}\n\n'
+            f'{_progress_description(progress)}'
         )
         embed = await success_embed(
             title='Level Status',
@@ -1107,7 +1097,7 @@ class RPGManager(commands.Cog):
         embed.set_thumbnail(url=target.display_avatar.url)
         await safe_send(interaction, embed=embed)
 
-    @nextcord.slash_command(name='rank', description='View your rank card')
+    @nextcord.slash_command(name='rank', description='View a rank card for progress across all servers')
     @safe_slash_command(requires_db=True)
     async def rank_command(
         self,
@@ -1119,9 +1109,7 @@ class RPGManager(commands.Cog):
         """Generate and send a visual rank card."""
         await interaction.response.defer()
         target = user or interaction.user
-        row = await self._user_row(target.id, 'points, current_streak') or {}
-        points = row.get('points') or 0
-        rank = await self._get_user_rank(target.id) if points else None
+        progress, rank, streak = await self._global_rank_status(target.id)
 
         avatar_bytes = None
         try:
@@ -1138,13 +1126,17 @@ class RPGManager(commands.Cog):
         buffer = await generate_rank_card(
             username=target.display_name,
             avatar_bytes=avatar_bytes,
-            level=calculate_level(points),
-            current_xp=points,
-            xp_needed=points + points_to_next_level(points),
-            rank=rank or 0,
-            streak=row.get('current_streak') or 0,
+            progress=progress,
+            rank=rank,
+            streak=streak,
         )
-        await interaction.followup.send(file=nextcord.File(fp=buffer, filename='rank_card.png'))
+        rank_text = f'Rank #{rank}' if rank else 'Unranked'
+        description = (
+            f'{target.display_name}. Across all servers: {rank_text}. '
+            f'Level {progress.level:,}, {progress.total_xp:,} total XP. '
+            f'{progress.progress_text}; {progress.remaining_text}. Current streak: {streak}d.'
+        )
+        await safe_send(interaction, file=nextcord.File(fp=buffer, filename='rank_card.png', description=description))
 
     @nextcord.slash_command(name='leaderboard', description='View the community XP and activity leaderboards')
     async def leaderboard_group(self, interaction: nextcord.Interaction) -> None:
@@ -1152,7 +1144,7 @@ class RPGManager(commands.Cog):
             title='Leaderboard Commands',
             description=(
                 '**Available subcommands:**\n\n'
-                '• `/leaderboard show [category] [period]` — All time (all servers) or this server '
+                '• `/leaderboard show [category] [period]` — This server, all time or '
                 'for the past week, past month or this season\n'
                 "• `/leaderboard season` — This server's current and previous season"
             ),
@@ -1207,7 +1199,7 @@ class RPGManager(commands.Cog):
             pages[-1] += '\n\n*Tracked only if this server enabled activity tracking; members can `/privacy optout`.*'
         if category == 'xp' and period == 'alltime':
             server_xp = await self._guild_xp(interaction.user.id, guild.id)
-            rank = await self._get_user_rank(interaction.user.id, guild.id) if server_xp else None
+            rank = await self._get_server_rank(interaction.user.id, guild.id) if server_xp else None
             pages[-1] += (
                 f'\n\n──────────\n'
                 f'\U0001f464 **Your rank here**: {f"#{rank}" if rank else "Unranked"} | **{server_xp:,}** XP in this server'
@@ -1315,7 +1307,10 @@ class RPGManager(commands.Cog):
             description=(
                 '**Available subcommands:**\n\n'
                 '• `/activity stats [user]` — All-time totals (all servers)\n'
-                '• `/activity summary [user]` — Last 7 days in this server'
+                '• `/activity summary [user]` — XP earned and activity over 7 UTC days in this server\n\n'
+                'Level and rank use XP across all servers. Activity totals can grow without XP: '
+                'for example, time alone in voice counts toward minutes but not XP, '
+                'and servers can turn off leveling while keeping activity totals.'
             ),
             contributor_source=__name__,
             user=interaction.user,
@@ -1337,7 +1332,8 @@ class RPGManager(commands.Cog):
         row = await self._user_row(
             target.id,
             """points, total_messages, total_voice_minutes, total_streaming_minutes, total_gaming_minutes,
-               total_coding_minutes, total_commands, last_active, current_streak, longest_streak, presence_opt_in""",
+               total_coding_minutes, total_commands, last_active, current_streak, longest_streak, last_streak_date,
+               presence_opt_in""",
         )
         if not row:
             embed = await info_embed(
@@ -1350,8 +1346,8 @@ class RPGManager(commands.Cog):
             await safe_send(interaction, embed=embed, ephemeral=True)
             return
 
-        points = row['points'] or 0
-        current_streak = row.get('current_streak') or 0
+        progress = LevelProgress(row['points'] or 0)
+        current_streak = _current_streak(row, datetime.now(UTC).date())
         last_active = row.get('last_active')
         last_active_text = 'Never'
         if last_active:
@@ -1359,19 +1355,12 @@ class RPGManager(commands.Cog):
                 last_active = last_active.replace(tzinfo=UTC)
             last_active_text = f'<t:{int(last_active.timestamp())}:R>'
 
-        activity_role = 'None'
-        for role_key, threshold in reversed(_ACTIVITY_ROLE_THRESHOLDS):
-            if points >= threshold:
-                activity_role = _ACTIVITY_ROLE_NAMES[role_key]
-                break
-
         description = (
-            f'{_progress_bar(points)}\n'
-            f'`{points_to_next_level(points):,} XP to next level`\n\n'
-            f'\U0001f464 **Level** {calculate_level(points)} • **XP** {points:,} • **Rank** {activity_role}\n'
-            f'\U0001f525 **Streak**: {current_streak}d (Best: {row.get("longest_streak") or 0}d) | '
-            f'Bonus: {_streak_multiplier(current_streak)}x XP\n'
-            '*All servers, all time.*'
+            '**Across all servers**\n'
+            f'**Level {progress.level:,}** · **{progress.total_xp:,} total XP**\n'
+            f'{_progress_description(progress)}\n\n'
+            f'\U0001f525 **Current streak**: {current_streak}d (Best: {row.get("longest_streak") or 0}d) · '
+            f'Streak multiplier: {_streak_multiplier(current_streak):g}×'
         )
         embed = await success_embed(
             title=f'Activity Stats — {target.display_name}',
@@ -1393,7 +1382,7 @@ class RPGManager(commands.Cog):
         else:
             embed.add_field(
                 name='\U0001f3ae Games / coding / streaming',
-                value='Not tracked (you opted out — `/privacy optin` to allow it again)',
+                value='Not shown for this member.',
                 inline=False,
             )
         embed.add_field(name='\U0001f552 Last Active', value=last_active_text, inline=True)
@@ -1409,17 +1398,21 @@ class RPGManager(commands.Cog):
         ),
     ):
         """Last 7 UTC days (today included) in this server, one bar per day (empty days shown)."""
+        guild = interaction.guild
+        if guild is None:
+            await safe_send(interaction, content='Use `/activity summary` in a server to see activity recorded there.')
+            return
         target = user or interaction.user
         today = datetime.now(UTC).date()
         start = today - timedelta(days=6)
         rows = await db.fetch(
             """
-            SELECT activity_date, messages, voice_minutes, gaming_minutes, streaming_minutes, coding_minutes
+            SELECT activity_date, xp_earned, messages, voice_minutes, gaming_minutes, streaming_minutes, coding_minutes
             FROM user_activity_daily
             WHERE user_id = $1 AND guild_id = $2 AND activity_date BETWEEN $3 AND $4
             """,
             target.id,
-            interaction.guild.id if interaction.guild else 0,
+            guild.id,
             start,
             today,
         )
@@ -1433,10 +1426,13 @@ class RPGManager(commands.Cog):
             h, m = divmod(val, 60)
             return f'{h}h {m}m' if h else f'{m}m'
 
-        streak_row = await self._user_row(target.id, 'current_streak, longest_streak, presence_opt_in') or {}
-        current_streak = streak_row.get('current_streak') or 0
+        streak_row = (
+            await self._user_row(target.id, 'current_streak, longest_streak, last_streak_date, presence_opt_in') or {}
+        )
+        current_streak = _current_streak(streak_row, today)
         messages, voice = series('messages'), series('voice_minutes')
         lines = [
+            f'**{sum(series("xp_earned")):,} XP earned in this server**',
             f'\U0001f4ac Messages: {_sparkline(messages)} **{sum(messages)}**',
             f'\U0001f50a Voice: {_sparkline(voice)} **{fmt_hours(sum(voice))}**',
         ]
@@ -1450,9 +1446,9 @@ class RPGManager(commands.Cog):
                 lines.append(f'{label}: {_sparkline(values)} **{fmt_hours(sum(values))}**')
         lines += [
             '',
-            f'\U0001f525 **Streak**: {current_streak}d (Best: {streak_row.get("longest_streak") or 0}d) | '
-            f'Bonus: {_streak_multiplier(current_streak)}x XP',
             f'*{start:%d %b} – {today:%d %b} (UTC), this server.*',
+            f'\U0001f525 **Current streak (all servers)**: {current_streak}d (Best: {streak_row.get("longest_streak") or 0}d) · '
+            f'Streak multiplier: {_streak_multiplier(current_streak):g}×',
         ]
         embed = await success_embed(
             title=f'Activity Summary — {target.display_name}',
