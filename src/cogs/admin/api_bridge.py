@@ -2,7 +2,7 @@
 
 - ``bot_status`` (one row) every minute: version, latency, guild count, DB state, outbound guard state.
 - ``bot_guild_snapshot`` per guild: name, icon, counts, channels, roles, the bot's permissions.
-  Refreshed every 5 minutes, and within a minute after a guild/channel/role change. Removed when the
+  Refreshed every 5 minutes, and on the next tick after a guild/channel/role or bot role assignment change. Removed when the
   bot leaves a guild, so the API's "bot is in this guild" check stays truthful.
 """
 
@@ -118,9 +118,14 @@ class ApiBridge(commands.Cog):
         full = self._ticks % SNAPSHOT_EVERY_TICKS == 0
         self._ticks += 1
         targets = self.bot.guilds if full else [g for g in self.bot.guilds if g.id in self._dirty]
-        self._dirty.clear()
+        self._dirty.update(guild.id for guild in targets)
         for guild in targets:
-            await db.execute(_SNAPSHOT_SQL, *guild_snapshot(guild))
+            self._dirty.discard(guild.id)
+            try:
+                await db.execute(_SNAPSHOT_SQL, *guild_snapshot(guild))
+            except Exception:
+                self._mark(guild)
+                raise
         if full:
             current = [g.id for g in self.bot.guilds]
             await db.execute('DELETE FROM bot_guild_snapshot WHERE NOT (guild_id = ANY($1::bigint[]))', current)
@@ -173,6 +178,11 @@ class ApiBridge(commands.Cog):
         self, _before: nextcord.abc.GuildChannel, after: nextcord.abc.GuildChannel
     ) -> None:
         self._mark(after.guild)
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: nextcord.Member, after: nextcord.Member) -> None:
+        if self.bot.user and after.id == self.bot.user.id and before.roles != after.roles:
+            self._mark(after.guild)
 
     @commands.Cog.listener()
     async def on_guild_role_create(self, role: nextcord.Role) -> None:

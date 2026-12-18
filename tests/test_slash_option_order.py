@@ -91,3 +91,10 @@ def test_required_options_precede_optional_ones(application_payloads):
             failures.append(f'{cog_name} cog, {violation}')
 
     assert not failures, 'Required slash option placed after an optional one:\n' + '\n'.join(failures)
+
+
+def test_marketplace_currency_is_required_autocomplete_not_static_choices(application_payloads):
+    market = next(payload for _, command, payload in application_payloads if command.name == 'marketplace')
+    post = next(option for option in market['options'] if option['name'] == 'post')
+    currency = next(option for option in post['options'] if option['name'] == 'currency')
+    assert currency['required'] and currency['autocomplete'] and not currency.get('choices')

@@ -11,6 +11,8 @@ import hashlib
 import json
 import logging
 import random
+import re
+import time
 import uuid
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
@@ -23,6 +25,28 @@ from src.services.marketplace_images import StoredImage, validated_core_image
 
 logger = logging.getLogger('VEKA.marketplace.core')
 BASE = '/v1/integrations/marketplace'
+# Compatibility with core versions that predate currencies on GET /communities.
+DEFAULT_CURRENCIES = ('USD', 'AED', 'INR')
+
+
+def configured_currencies(body: dict) -> tuple[str, ...]:
+    if 'currencies' not in body:
+        return DEFAULT_CURRENCIES
+    codes = body['currencies']
+    if (
+        not isinstance(codes, list)
+        or not codes
+        or any(not isinstance(code, str) or not re.fullmatch('[A-Z]{3}', code) for code in codes)
+    ):
+        raise CoreError(502, 'invalid_marketplace_currencies')
+    return tuple(dict.fromkeys(codes))
+
+
+def configured_discovery_terms(body: dict) -> tuple[str, ...]:
+    terms = body.get('discovery_terms', [])
+    if not isinstance(terms, list) or any(not isinstance(term, str) for term in terms):
+        raise CoreError(502, 'invalid_marketplace_discovery_terms')
+    return tuple(dict.fromkeys(term.strip() for term in terms if term.strip()))
 
 
 def encode(value) -> str:
@@ -137,8 +161,15 @@ class CoreClient:
 class MarketplaceSync:
     def __init__(self, client: CoreClient, database: Database = db):
         self.client, self.db = client, database
+        self._binding_refresh = asyncio.Lock()
+        self._request_retry_at = 0.0
 
     async def refresh_bindings(self):
+        # A slower, older GET must not replace a newer snapshot of opt-outs.
+        async with self._binding_refresh:
+            await self._refresh_bindings()
+
+    async def _refresh_bindings(self):
         items: list[dict] = []
         cursor, seen = '', set()
         while True:
@@ -185,22 +216,36 @@ class MarketplaceSync:
         reply = await self.client.request('PUT', f'{BASE}/bindings/discord/{guild_id}/{channel_id}', body=body)
         return bool(reply.get('created'))
 
-    async def communities(self) -> tuple[list[dict], str]:
-        """Communities a server's admins may send listings to, and the default one."""
+    async def refresh_communities(self) -> None:
         reply = await self.client.request('GET', BASE + '/communities')
         items = reply.get('items')
-        return (items if isinstance(items, list) else []), str(reply.get('default') or '')
-
-    async def refresh_communities(self) -> None:
-        items, default = await self.communities()
         await self.db.execute(
             'INSERT INTO marketplace_core_communities (id, body, refreshed_at) VALUES (TRUE, $1::jsonb, now()) '
             'ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, refreshed_at = now()',
-            encode({'items': items, 'default': default}),
+            encode(
+                {
+                    'items': items if isinstance(items, list) else [],
+                    'default': str(reply.get('default') or ''),
+                    'currencies': configured_currencies(reply),
+                    'discovery_terms': configured_discovery_terms(reply),
+                }
+            ),
         )
+
+    async def _cached_communities(self) -> dict:
+        body = await self.db.fetchval('SELECT body FROM marketplace_core_communities WHERE id')
+        return decoded(body) if body else {}
+
+    async def currencies(self) -> tuple[str, ...]:
+        return configured_currencies(await self._cached_communities())
+
+    async def discovery_terms(self) -> tuple[str, ...]:
+        return configured_discovery_terms(await self._cached_communities())
 
     async def apply_requests(self) -> bool:
         """Apply dashboard changes waiting in marketplace_binding_requests. True if any applied."""
+        if time.monotonic() < self._request_retry_at:
+            return False
         rows = await self.db.fetch(
             'SELECT guild_id, channel_id, mode, body, requested_at FROM marketplace_binding_requests '
             'WHERE applied_at IS NULL ORDER BY requested_at LIMIT 10'
@@ -214,7 +259,14 @@ class MarketplaceSync:
                 )
                 applied = True
             except CoreError as exc:
-                if exc.status >= 500:
+                if exc.status in {408, 429} or exc.status >= 500:
+                    self._request_retry_at = time.monotonic() + max(10, exc.retry_after)
+                    logger.warning(
+                        'Marketplace binding request delayed for guild %s channel %s (%s)',
+                        row['guild_id'],
+                        row['channel_id'],
+                        exc.code,
+                    )
                     break  # core unavailable: retry later, in order
                 error = exc.code
             # Only settle the request that was read; a newer one stays pending.
@@ -229,6 +281,22 @@ class MarketplaceSync:
         if applied:
             await self.refresh_bindings()
         return applied
+
+    async def has_pickup_optout(self, guild_id: int, channel_id: int, *, public: bool = False) -> bool:
+        # Honor explicit opt-outs until a successful request is reflected by a newer snapshot.
+        return bool(
+            await self.db.fetchval(
+                'SELECT 1 FROM marketplace_binding_requests r WHERE r.guild_id=$1 AND r.channel_id=$2 '
+                "AND (r.body->'enabled' = 'false'::jsonb OR r.body->'publication_enabled' = 'false'::jsonb "
+                "OR ($3::boolean AND r.body->'public_syndication_enabled' = 'false'::jsonb)) "
+                'AND (r.applied_at IS NULL OR r.error IS NOT NULL OR NOT EXISTS ('
+                'SELECT 1 FROM marketplace_core_bindings b WHERE b.guild_id=$1 AND b.channel_id=$2 '
+                'AND b.refreshed_at >= r.applied_at))',
+                guild_id,
+                channel_id,
+                public,
+            )
+        )
 
     async def known(self, guild_id: int, channel_id: int) -> bool:
         """Whether core has any binding for the channel, enabled or not."""
