@@ -331,6 +331,45 @@ async def test_real_sql_visibility_is_origin_channel_and_canonical_state_scoped(
     assert await repository.rows(mock_interaction) == []
 
 
+async def test_only_seller_can_read_current_sync_status_with_origin_access(integration, mock_interaction):
+    from unittest.mock import MagicMock
+
+    import nextcord
+
+    database, fake, sync, repository = integration
+    await observe(repository)
+    await database.execute("UPDATE marketplace_core_outbox SET status='blocked',error_code='policy_changed'")
+    channel = MagicMock(id=78)
+    channel.permissions_for.return_value = nextcord.Permissions(view_channel=True, read_message_history=True)
+    mock_interaction.guild.channels = [channel]
+    mock_interaction.guild.id = 77
+    mock_interaction.user.id = 80
+    (row,) = await repository.rows(mock_interaction, mine=True)
+    assert row['sync_status'] == 'blocked' and row['sync_had_error']
+    await observe(repository, description='Corrected details', consent={'audience': 'community', 'policy_version': '1'})
+    (row,) = await repository.rows(mock_interaction, listing_id='MP79')
+    assert row['sync_status'] == 'pending' and not row['sync_had_error']
+    channel.permissions_for.return_value = nextcord.Permissions.none()
+    assert await repository.rows(mock_interaction, mine=True) == []
+    channel.permissions_for.return_value = nextcord.Permissions(view_channel=True, read_message_history=True)
+    await database.execute(
+        "UPDATE marketplace_listings SET status='active',core_moderation='approved',core_visible=TRUE,audience='community'"
+    )
+    mock_interaction.user.id = 81
+    (row,) = await repository.rows(mock_interaction, listing_id='MP79')
+    assert row['sync_status'] is None and row['sync_source_state'] is None
+    assert await repository.rows(mock_interaction, mine=True) == []
+
+
+async def test_deleted_source_cannot_report_a_new_submission(integration):
+    database, fake, sync, repository = integration
+    listing = await observe(repository)
+    await repository.source_state(listing, 'deleted')
+    with pytest.raises(ValueError, match='deleted'):
+        await observe(repository, consent={'audience': 'community', 'policy_version': '1'})
+    assert await database.fetchval('SELECT count(*) FROM marketplace_core_outbox') == 2
+
+
 async def test_concurrent_observations_keep_durable_unique_revisions(integration):
     database, fake, sync, repository = integration
     await asyncio.gather(*(observe(repository, title=f'Keyboard revision {i}') for i in range(5)))
