@@ -120,7 +120,7 @@ VEKA is a professional community with members of many faiths, run by a Muslim ow
 
 - **Music and instruments:** music streams/stations, song playback, music bots, music leaderboards or promotion (e.g. top songs/artists).
 - **Gambling and chance-for-value:** betting, casino games, slots, coinflip/roulette for currency, lotteries, raffles you pay into, wagering XP/coins, and loot boxes, game cases and the keys that open them.
-- **Events and competitions:** no prizes of value, prize pools, competition entry fees, betting or wagering on predictions, music, celebration of other religions’ festivals, alcohol-serving venues, or unrestricted mixing (provide separate seating at in-person events).
+- **Events and competitions:** no prizes of value, prize pools, competition entry fees, betting or wagering on predictions, music, celebration of other religions’ festivals, alcohol-serving venues, or unrestricted mixing (seat men and women separately at in-person events).
 - **Marketplace:** sellers must own the goods they list. Do not list or promote musical instruments, music production or DJ services, alcohol, pork products, other intoxicants, adult or dating services, gambling products and loot boxes/cases/keys, banking or riba-related jobs and offers, or interest-bearing EMI/instalment plans. All submissions use core’s policy screening; do not add a second bot watchword list.
 - **Riba (interest) and shady finance:** interest-bearing loans or savings in any economy, crypto/NFT pump schemes, trading "signals", MLM/referral pyramids.
 - **Intoxicants and immoral content:** alcohol, drugs, NSFW/sexual content, dating/flirting features, vulgar humour commands.
