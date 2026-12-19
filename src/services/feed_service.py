@@ -110,6 +110,25 @@ async def update_subscription(
     return dict(row) if row else None
 
 
+async def retry_subscription(guild_id: int, subscription_id: int, *, actor: str | None = None) -> dict | None:
+    """Make a failing feed due at the next polling cycle instead of after its backoff (up to a day).
+
+    The failure count is kept, so a feed that still fails backs off again and the outage alert
+    (sent at the third failure) isn't repeated. Returns None if the feed isn't failing or not found.
+    """
+    async with db.transaction() as conn:
+        row = await conn.fetchrow(
+            f"""UPDATE feed_subscriptions SET next_retry_at = NULL, last_polled_at = NULL
+                WHERE id = $1 AND guild_id = $2 AND consecutive_failures > 0
+                RETURNING {_COLUMNS}""",
+            subscription_id,
+            guild_id,
+        )
+        if row is not None:
+            await _audit(conn, actor, guild_id, 'dashboard_feed_retried', {'subscription_id': subscription_id})
+    return dict(row) if row else None
+
+
 async def remove_subscription(guild_id: int, subscription_id: int, *, actor: str | None = None) -> bool:
     """Delete a subscription (its dedupe history goes with it via the FK cascade)."""
     async with db.transaction() as conn:

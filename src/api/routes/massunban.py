@@ -97,6 +97,7 @@ def _job(row) -> dict:
         'banned_by': str(row['banned_by']) if row['banned_by'] else None,
         'include_unaudited': row['include_unaudited'],
         'notify_users': row['notify_users'],
+        'reason': row['reason'] or '',  # so the dashboard can pre-fill "Start again"
         'matched': row['total_matched'],
         'attempted': row['total_attempted'],
         'succeeded': row['total_succeeded'],
@@ -113,7 +114,7 @@ def _job(row) -> dict:
 
 
 _JOB_COLUMNS = """id, status, source, requested_by, start_datetime, end_datetime, banned_by, include_unaudited,
-    notify_users, total_matched, total_attempted, total_succeeded, total_skipped, total_failed, dm_sent,
+    notify_users, reason, total_matched, total_attempted, total_succeeded, total_skipped, total_failed, dm_sent,
     metadata, created_at, completed_at"""
 
 
