@@ -1,20 +1,14 @@
-"""
-Radio Cog — plays podcasts and other spoken-word audio into a voice channel using FFmpeg.
-
-There are no built-in stations: the bot only plays what an admin queues with `/radio play <url>` or
-`/radio podcast <feed>`, and leaves the channel when it ends. Content must stay halal and religion-neutral
-(no music) — see "Content policy" in AGENTS.md.
-
-Requires: ffmpeg, opus, PyNaCl installed on the host system.
-Sources are direct audio URLs (Icecast/SHOUTcast streams, MP3/M4A files, HLS) and podcast RSS feeds —
-no yt-dlp, so YouTube/Spotify page links don't play.
-"""
+"""Disabled-by-default playback of operator-approved spoken-word podcasts."""
 
 import asyncio
 import logging
+import os
 from datetime import UTC, datetime
+from io import BytesIO
+from typing import TypedDict
 from urllib.parse import urlsplit
 
+import aiohttp
 import feedparser
 import nextcord
 from nextcord.ext import commands, tasks
@@ -25,43 +19,35 @@ from src.config.config import (
 )
 from src.core.lifecycle import has_running_loop, spawn
 from src.core.runtime_state import runtime_state
-from src.database.database import db
 from src.utils.embeds import error_embed, info_embed, success_embed, veka_embed
-from src.utils.http import PublicOnlyResolver, UnsafeURLError, fetch_public_url, validate_public_url
+from src.utils.http import UnsafeURLError, fetch_public_url, validate_public_url
 from src.utils.safety import admin_only, bot_operator_only, safe_send, safe_slash_command
 
 logger = logging.getLogger('VEKA.radio')
 
-FFMPEG_OPTIONS = {
-    # Admins can play any URL: only network protocols, so a playlist can't make FFmpeg read local files.
-    'before_options': (
-        '-protocol_whitelist http,https,tcp,tls,crypto '
-        '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin'
-    ),
-    # FFmpegPCMAudio already adds '-f s16le -ar 48000 -ac 2'; adding '-f opus' here overrode it and produced
-    # an Ogg container that was played as raw PCM (noise). Only drop video (audit H-09).
-    'options': '-vn',
-}
-
-# Podcast feeds can be large; still bounded so a hostile URL can't exhaust memory.
-PODCAST_FEED_MAX_BYTES = 10 * 1024 * 1024
+PODCAST_FEED_MAX_BYTES = 2 * 1024 * 1024
+PODCAST_AUDIO_MAX_BYTES = 40 * 1024 * 1024
+APPROVED_URLS = frozenset(os.getenv('RADIO_APPROVED_PODCAST_URLS', '').split())
 
 
-async def resolve_public_media_url(url: str) -> str:
-    """Validate a user-supplied media URL (http/https, host resolves only to public addresses).
+class PodcastSource(TypedDict):
+    name: str
+    emoji: str
+    audio: bytes
 
-    FFmpeg fetches the URL itself, so this is a pre-flight check; the protocol whitelist in FFMPEG_OPTIONS keeps it
-    to network protocols. Raises UnsafeURLError.
-    """
+
+def approved_podcast_url(url: str) -> str:
     url = validate_public_url(url)
-    host = urlsplit(url).hostname or ''
-    resolver = PublicOnlyResolver()
-    try:
-        await resolver.resolve(host, 0)
-    except OSError as exc:
-        raise UnsafeURLError('That host does not resolve to a public address.') from exc
-    finally:
-        await resolver.close()
+    parts = urlsplit(url)
+    if (
+        url not in APPROVED_URLS
+        or parts.scheme != 'https'
+        or parts.username is not None
+        or parts.password is not None
+        or parts.fragment
+        or parts.port not in (None, 443)
+    ):
+        raise UnsafeURLError('Only explicitly approved HTTPS podcast feeds and episodes are allowed.')
     return url
 
 
@@ -74,7 +60,7 @@ def parse_podcast_episodes(content: bytes) -> tuple[str, list[dict[str, str]]]:
             (
                 enc.get('href')
                 for enc in entry.get('enclosures', [])
-                if enc.get('href') and (enc.get('type', '').startswith(('audio/', 'video/')) or not enc.get('type'))
+                if enc.get('href') and (enc.get('type', '').startswith('audio/') or not enc.get('type'))
             ),
             None,
         )
@@ -84,12 +70,13 @@ def parse_podcast_episodes(content: bytes) -> tuple[str, list[dict[str, str]]]:
 
 
 class RadioManager(commands.Cog):
-    """Radio — plays an admin-chosen podcast episode or audio URL into a voice channel using FFmpeg."""
+    """Radio — plays an operator-approved podcast episode into a voice channel using FFmpeg."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        # What is playing (or queued to play): {'name', 'url', 'emoji'}. None = idle.
-        self._source: dict[str, str] | None = None
+        # Approved audio buffered for the current session. None = idle.
+        self._source: PodcastSource | None = None
+        self._download = asyncio.Lock()
         # Bumped on every play; an `after=` callback from an older play is ignored (intentional stop/switch).
         self._play_generation: int = 0
         self._voice_client: nextcord.VoiceClient | None = None
@@ -105,13 +92,10 @@ class RadioManager(commands.Cog):
         """Start background tasks (called from on_ready). Nothing auto-plays: there are no built-in stations."""
         if not self.monitor_stability.is_running():
             self.monitor_stability.start()
-        if not self.track_radio_listeners.is_running():
-            self.track_radio_listeners.start()
 
     def cog_unload(self):
         """Disconnect and stop tasks when cog is unloaded (nextcord calls this synchronously)."""
         self.monitor_stability.cancel()
-        self.track_radio_listeners.cancel()
         if has_running_loop():
             spawn(self._disconnect(), name='radio:disconnect')
 
@@ -119,15 +103,15 @@ class RadioManager(commands.Cog):
     # Internal helpers
     # ============================================================
 
-    def _now_playing(self) -> dict[str, str] | None:
-        """Name/url/emoji of what is playing now, or None when idle."""
+    def _now_playing(self) -> PodcastSource | None:
+        """Details of what is playing now, or None when idle."""
         return self._source
 
     def _now_playing_label(self) -> str:
         source = self._now_playing()
         return f'{source["emoji"]} {source["name"]}' if source else 'Nothing'
 
-    async def _start(self, source: dict[str, str]) -> bool:
+    async def _start(self, source: PodcastSource) -> bool:
         """Play `source`, joining the radio channel first if needed. Returns True if it is playing."""
         self._source = source
         self._manual_stop = False
@@ -188,9 +172,10 @@ class RadioManager(commands.Cog):
             return
 
         source = nextcord.FFmpegPCMAudio(
-            self._source['url'],
-            before_options=FFMPEG_OPTIONS['before_options'],
-            **{k: v for k, v in FFMPEG_OPTIONS.items() if k != 'before_options'},  # type: ignore[arg-type]
+            BytesIO(self._source['audio']),
+            pipe=True,
+            before_options='-protocol_whitelist pipe -f mp3 -nostdin',
+            options='-vn',
         )
         self._play_generation += 1
         generation = self._play_generation
@@ -242,25 +227,40 @@ class RadioManager(commands.Cog):
         return f'{minutes}m {seconds}s'
 
     async def _play_url(self, url: str, title: str | None = None, *, emoji: str = '\U0001f517') -> tuple[bool, str]:
-        """Validate a URL and play it. Returns (ok, user-facing message)."""
+        """Download one approved MP3 without redirects; FFmpeg never fetches URLs."""
         try:
-            url = await resolve_public_media_url(url)
-        except UnsafeURLError as exc:
-            return False, str(exc)
+            url = approved_podcast_url(url)
+        except ValueError:
+            return False, 'That podcast episode is not on the approved list.'
         if not await self._get_target_channel_id():
-            return False, 'No radio voice channel is configured. Set one with `/setup` or `/radio move`.'
-        name = nextcord.utils.escape_markdown((title or urlsplit(url).hostname or 'Custom stream')[:100])
-        if not await self._start({'name': name, 'url': url, 'emoji': emoji}):
-            return False, 'Could not connect to the voice channel. Check logs for details.'
-        logger.info('Radio playing custom source from %s', urlsplit(url).hostname)
+            return False, 'No radio voice channel is configured. Set one with `/radio move`.'
+        if self._download.locked():
+            return False, 'Another episode is being loaded. Try again shortly.'
+        async with self._download:
+            try:
+                status, audio = await fetch_public_url(
+                    url,
+                    max_bytes=PODCAST_AUDIO_MAX_BYTES,
+                    follow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                )
+            except (ValueError, aiohttp.ClientError, TimeoutError):
+                return False, 'Could not download that approved MP3 episode.'
+            if status != 200 or not audio:
+                return False, 'Could not download that approved MP3 episode.'
+            name = nextcord.utils.escape_markdown((title or urlsplit(url).hostname or 'Podcast')[:100])
+            if not await self._start({'name': name, 'audio': audio, 'emoji': emoji}):
+                self._source = None
+                return False, 'Could not connect to the voice channel. Check logs for details.'
         return True, f'{emoji} **{name}**\nThe radio leaves the channel when it ends.'
 
     async def _play_podcast(self, feed_url: str, episode: int = 1) -> tuple[bool, str]:
         """Fetch a podcast feed and play episode N (1 = newest). Returns (ok, user-facing message)."""
         try:
-            status, body = await fetch_public_url(feed_url, max_bytes=PODCAST_FEED_MAX_BYTES)
-        except UnsafeURLError as exc:
-            return False, str(exc)
+            feed_url = approved_podcast_url(feed_url)
+            status, body = await fetch_public_url(feed_url, max_bytes=PODCAST_FEED_MAX_BYTES, follow_redirects=False)
+        except ValueError:
+            return False, 'That podcast feed is not approved or could not be read.'
         except Exception as exc:
             logger.info('Podcast feed fetch failed: %s', type(exc).__name__)
             return False, 'Could not fetch that feed.'
@@ -269,7 +269,7 @@ class RadioManager(commands.Cog):
         feed_title, episodes = await asyncio.to_thread(parse_podcast_episodes, body)
         if not episodes:
             return False, 'That URL is not a podcast feed with audio episodes.'
-        if episode > len(episodes):
+        if not 1 <= episode <= len(episodes):
             return False, f'That feed only has {len(episodes)} episode(s).'
         chosen = episodes[episode - 1]
         return await self._play_url(chosen['url'], f'{feed_title} — {chosen["title"]}', emoji='\U0001f399️')
@@ -319,50 +319,12 @@ class RadioManager(commands.Cog):
         await self.bot.wait_until_ready()
 
     # ============================================================
-    # Radio listener tracking — every 5 minutes
-    # ============================================================
-
-    @tasks.loop(minutes=5)
-    async def track_radio_listeners(self):
-        """Track who is listening to the radio and record their time."""
-        if not self._is_connected() or not runtime_state.db_available:
-            return
-
-        if not self._voice_client or not self._voice_client.channel:
-            return
-
-        channel = self._voice_client.channel
-        if not isinstance(channel, nextcord.VoiceChannel):
-            return
-        listeners = [m for m in channel.members if not m.bot]
-
-        for member in listeners:
-            try:
-                await db.execute(
-                    """
-                    INSERT INTO user_activity_details (user_id, activity_type, activity_name, duration_minutes, last_seen)
-                    VALUES ($1, 'radio', 'Radio Stream', 5, NOW())
-                    ON CONFLICT (user_id, activity_type, activity_name)
-                    DO UPDATE SET
-                        duration_minutes = user_activity_details.duration_minutes + 5,
-                        last_seen = NOW()
-                    """,
-                    str(member.id),
-                )
-            except Exception as exc:
-                logger.debug('Failed to track radio listener %s: %s', member, exc)
-
-    @track_radio_listeners.before_loop
-    async def before_track_radio_listeners(self):
-        await self.bot.wait_until_ready()
-
-    # ============================================================
     # Commands
     # ============================================================
 
     @nextcord.slash_command(
         name='radio',
-        description='Play podcasts and other audio in the radio voice channel',
+        description='Play approved podcasts in the radio voice channel',
         contexts=[nextcord.InteractionContextType.guild],
     )
     async def radio_group(self, interaction: nextcord.Interaction):
@@ -373,7 +335,7 @@ class RadioManager(commands.Cog):
                 '**Subcommands:**\n\n'
                 '• `/radio status` — Show radio status\n'
                 '• `/radio podcast <feed>` — Play a podcast episode (admin)\n'
-                '• `/radio play <url>` — Play an audio URL (admin)\n'
+                '• `/radio play <url>` — Play an approved MP3 podcast episode (admin)\n'
                 '• `/radio stop` — Stop and leave the channel (admin)\n'
                 '• `/radio move` — Move to another channel (admin)'
             ),
@@ -407,14 +369,14 @@ class RadioManager(commands.Cog):
         )
         await safe_send(interaction, embed=embed, ephemeral=True)
 
-    @radio_group.subcommand(name='play', description='Play a public audio URL (admin only)')
+    @radio_group.subcommand(name='play', description='Play an approved MP3 podcast episode (admin only)')
     @safe_slash_command()
     @admin_only()
     @bot_operator_only()
     async def radio_play(
         self,
         interaction: nextcord.Interaction,
-        url: str = nextcord.SlashOption(description='Direct audio URL (stream, MP3/M4A file, HLS .m3u8)'),
+        url: str = nextcord.SlashOption(description='Exact approved MP3 podcast episode URL'),
         title: str | None = nextcord.SlashOption(description='Name to show in status', required=False, default=None),
     ):
         """Play an audio URL; the radio leaves the channel when it ends."""
@@ -529,7 +491,7 @@ class RadioManager(commands.Cog):
     @admin_only()
     @bot_operator_only()
     async def prefix_radio_play(self, ctx: commands.Context, url: str, *, title: str | None = None):
-        """Play a public audio URL. Usage: !radioplay <url> [title]"""
+        """Play an approved MP3 podcast episode. Usage: !radioplay <url> [title]"""
         ok, message = await self._play_url(url, title)
         await safe_send(ctx, message if ok else f'❌ {message}')
 

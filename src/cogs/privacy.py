@@ -29,9 +29,9 @@ POLICY_URL = os.getenv('VEKA_BOT_POLICY_URL', 'https://veka.gg/legal/bots')
 
 WHAT_IS_TRACKED = (
     '**For XP and levels:** message count, voice minutes, command count, streaks (counts only).\n'
-    '**In servers that enabled activity tracking, unless you opt out:** games you play, coding apps, and '
-    'streaming time (from your Discord activity), shown in `/most` and activity stats.\n'
-    '**Never:** music/Spotify, message content, DMs.\n'
+    '**Presence (where enabled, unless you opt out):** gaming, coding and streaming minutes, with no XP. '
+    'New game and app names are not recorded. Past names may still be in your export; `/privacy delete` erases them.\n'
+    '**Not tracked as activity:** music/Spotify, message content, or DMs.\n'
     f'Full details, retention and your rights: {POLICY_URL}'
 )
 
@@ -127,8 +127,7 @@ class Privacy(commands.Cog):
         await set_presence_opt_in(self.bot, interaction.user.id, True)
         embed = await success_embed(
             'Activity tracking allowed',
-            'In servers that enabled activity tracking, the bot records which games, coding apps and streams '
-            'you are active in, and for how long, for leaderboards and activity stats. Server staff can see it. '
+            'Where enabled, the bot counts gaming, coding and streaming minutes for activity stats, without names or XP. '
             f'Turn it off any time with `/privacy optout`. Details: {POLICY_URL}',
             contributor_source=__name__,
         )

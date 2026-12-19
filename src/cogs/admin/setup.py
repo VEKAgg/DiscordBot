@@ -78,6 +78,7 @@ def _build_settings_embed(guild: nextcord.Guild, settings: GuildSettings) -> lis
         f'**Radio Channel**: {_format_channel(guild, settings.radio_channel_id)}',
         f'**Leaderboard Channel**: {_format_channel(guild, settings.leaderboard_channel_id)}',
         f'**Marketplace Channel**: {_format_channel(guild, settings.marketplace_channel_id)}',
+        f'**Mentorship Channel**: {_format_channel(guild, settings.mentorship_channel_id)}',
         f'**Muted Role**: {_format_role(guild, settings.muted_role_id)}',
         f'**Inactivity DMs**: {"On" if settings.inactivity_dm_enabled else "Off"}',
         f'**Welcome Cards**: {"On" if settings.welcome_card_enabled else "Off"}',

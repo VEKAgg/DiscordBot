@@ -53,6 +53,16 @@ All settings are environment variables; see `.env.example`.
 
 Channels and roles are configured per server with `/setup` or the dashboard. Access is not configured through the environment: **operators = Developer Portal team members with the Admin/Developer role**, each server's admin/staff/perk roles come from `/setup roles` or the dashboard, and the alert channel is set with `/operator alerts`.
 
+### Mentorship discussions
+
+Set the Mentorship Channel with `/setup set` (choose `mentorship`) or the dashboard’s server settings. Use a dedicated text channel that staff and participants can see. Give participants **Send Messages in Threads**, and give the bot **View Channel**, **Send Messages**, **Create Public Threads**, **Send Messages in Threads** and **Manage Threads** there. Threads inherit the channel’s visibility. `/mentor accept` opens a thread; find its link again with `/mentor engagements`. Private request details are shown only to participants in ephemeral slash-command responses; no mentorship DMs are sent. Existing engagements without a thread can use a staff-created discussion thread.
+
+### Marketplace and activity
+
+Discord listing submissions ask the author to confirm they own the item. Core screens forum, text and command submissions with the same policy as web listings. A queued submission is not proof of approval: `/marketplace mylistings` reports whether it is still syncing or held for review.
+
+Messages, commands and voice can earn XP. If presence tracking is enabled, VEKA counts gaming, coding and streaming minutes without recording new names or awarding presence XP. `/privacy optout` stops presence collection. `/privacy export` may include older records, and `/privacy delete` removes them along with other stored activity.
+
 ### Website leaderboard sync
 
 When the core integration is configured, the bot replaces its Discord leaderboard snapshots about every 15 minutes. Grant the existing installation service key `leaderboard:write` in core; its name must match the installation used for Discord marketplace bindings. Guild snapshots contribute to community boards only through enabled bindings. Turning off the guild's Leaderboards module clears its guild snapshots on the next successful sync; it does not change the bot's global activity totals.

@@ -135,27 +135,6 @@ class Stats(commands.Cog):
     # DB helpers (presence data: opted-in members only)
     # ============================================================
 
-    async def _top_names(self, activity_type: str, limit: int = 10) -> list[dict]:
-        """Top activity names (games/apps) by total minutes across opted-in members."""
-        try:
-            rows = await db.fetch(
-                """
-                SELECT d.activity_name, SUM(d.duration_minutes) AS total_minutes
-                FROM user_activity_details d
-                JOIN users u ON u.discord_id = d.user_id AND u.presence_opt_in
-                WHERE d.activity_type = $1
-                GROUP BY d.activity_name
-                ORDER BY total_minutes DESC
-                LIMIT $2
-                """,
-                activity_type,
-                limit,
-            )
-            return [dict(row) for row in rows]
-        except Exception as exc:
-            logger.debug('Failed to fetch top names for %s: %s', activity_type, type(exc).__name__)
-            return []
-
     async def _top_users(self, column: str, limit: int = 10) -> list[dict]:
         """Top opted-in members by an all-time presence total (global)."""
         if column not in ('total_streaming_minutes', 'total_gaming_minutes', 'total_coding_minutes'):
@@ -229,9 +208,9 @@ class Stats(commands.Cog):
             title='Activity Leaderboards',
             description=(
                 '**Available subcommands:**\n\n'
-                '• `/most streamed` — Top streamers and games\n'
-                '• `/most played` — Most popular games\n'
-                '• `/most coded` — Top coders and apps\n\n'
+                '• `/most streamed` — Members by streaming time\n'
+                '• `/most played` — Members by game time\n'
+                '• `/most coded` — Members by coding time\n\n'
                 'Tracked only in servers that enabled activity tracking; members can `/privacy optout`.'
             ),
             contributor_source=__name__,
@@ -240,95 +219,33 @@ class Stats(commands.Cog):
         )
         await safe_send(interaction, embed=embed, ephemeral=True)
 
-    @most_group.subcommand(name='streamed', description='Top streamers and most streamed games')
-    @safe_slash_command(requires_db=True)
-    async def most_streamed(
-        self,
-        interaction: nextcord.Interaction,
-        category: str = nextcord.SlashOption(description='What to show', required=False, choices=['hours', 'games']),
-    ):
+    async def _member_board(self, interaction: nextcord.Interaction, column: str, title: str) -> None:
         await interaction.response.defer()
-        if (category or 'hours') == 'hours':
-            rows = await self._top_users('total_streaming_minutes')
-            await self._send_board(
-                interaction,
-                'Most Streamed — Hours',
-                rows,
-                lambda r: self._resolve_member_name(r['discord_id'], interaction.guild),
-                lambda r: _format_minutes(r['minutes']),
-                'No streaming data recorded yet.',
-                rows[0]['discord_id'] if rows else None,
-            )
-        else:
-            rows = await self._top_names('streaming_game')
-            await self._send_board(
-                interaction,
-                'Most Streamed — Games',
-                rows,
-                lambda r: r['activity_name'],
-                lambda r: _format_minutes(r['total_minutes']),
-                'No streaming game data recorded yet.',
-            )
+        rows = await self._top_users(column)
+        await self._send_board(
+            interaction,
+            title,
+            rows,
+            lambda r: self._resolve_member_name(r['discord_id'], interaction.guild),
+            lambda r: _format_minutes(r['minutes']),
+            'No activity recorded yet.',
+            rows[0]['discord_id'] if rows else None,
+        )
 
-    @most_group.subcommand(name='played', description='Most popular games and top gamers')
+    @most_group.subcommand(name='streamed', description='Members ranked by total streaming time')
     @safe_slash_command(requires_db=True)
-    async def most_played(
-        self,
-        interaction: nextcord.Interaction,
-        category: str = nextcord.SlashOption(description='What to show', required=False, choices=['games', 'users']),
-    ):
-        await interaction.response.defer()
-        if (category or 'games') == 'games':
-            rows = await self._top_names('game')
-            await self._send_board(
-                interaction,
-                'Most Played — Games',
-                rows,
-                lambda r: r['activity_name'],
-                lambda r: _format_minutes(r['total_minutes']),
-                'No gaming data recorded yet.',
-            )
-        else:
-            rows = await self._top_users('total_gaming_minutes')
-            await self._send_board(
-                interaction,
-                'Most Played — Users',
-                rows,
-                lambda r: self._resolve_member_name(r['discord_id'], interaction.guild),
-                lambda r: _format_minutes(r['minutes']),
-                'No gaming data recorded yet.',
-                rows[0]['discord_id'] if rows else None,
-            )
+    async def most_streamed(self, interaction: nextcord.Interaction):
+        await self._member_board(interaction, 'total_streaming_minutes', 'Most Streamed — Members')
 
-    @most_group.subcommand(name='coded', description='Top coders and most used coding apps')
+    @most_group.subcommand(name='played', description='Members ranked by total game time')
     @safe_slash_command(requires_db=True)
-    async def most_coded(
-        self,
-        interaction: nextcord.Interaction,
-        category: str = nextcord.SlashOption(description='What to show', required=False, choices=['users', 'apps']),
-    ):
-        await interaction.response.defer()
-        if (category or 'users') == 'users':
-            rows = await self._top_users('total_coding_minutes')
-            await self._send_board(
-                interaction,
-                'Most Coded — Users',
-                rows,
-                lambda r: self._resolve_member_name(r['discord_id'], interaction.guild),
-                lambda r: _format_minutes(r['minutes']),
-                'No coding data recorded yet.',
-                rows[0]['discord_id'] if rows else None,
-            )
-        else:
-            rows = await self._top_names('coding')
-            await self._send_board(
-                interaction,
-                'Most Coded — Apps',
-                rows,
-                lambda r: r['activity_name'],
-                lambda r: _format_minutes(r['total_minutes']),
-                'No coding app data recorded yet.',
-            )
+    async def most_played(self, interaction: nextcord.Interaction):
+        await self._member_board(interaction, 'total_gaming_minutes', 'Most Played — Members')
+
+    @most_group.subcommand(name='coded', description='Members ranked by total coding time')
+    @safe_slash_command(requires_db=True)
+    async def most_coded(self, interaction: nextcord.Interaction):
+        await self._member_board(interaction, 'total_coding_minutes', 'Most Coded — Members')
 
     # ============================================================
     # /serverstats — this server, from per-day rollups

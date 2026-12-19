@@ -3,15 +3,16 @@
 import logging
 
 import nextcord
-from nextcord.ext import commands, tasks
+from nextcord.ext import commands
 
 from src.config.config import MENTORSHIP_CATEGORIES, MENTORSHIP_ROLES
+from src.services.guild_settings_service import guild_settings_service
 from src.services.mentorship_service import MentorshipService
 from src.utils.embed_limits import bounded_items, clip_text
 from src.utils.embeds import info_embed, success_embed
 from src.utils.outbound import outbound
 from src.utils.roles import punitive_role_problem
-from src.utils.safety import ValidationError, safe_background_task, safe_command, safe_send, safe_slash_command
+from src.utils.safety import ValidationError, safe_command, safe_send, safe_slash_command
 
 logger = logging.getLogger('VEKA.mentorship')
 
@@ -20,13 +21,6 @@ class Mentorship(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.mentorship_service = MentorshipService(bot)
-
-    async def cog_ready(self):
-        if not self.check_in_loop.is_running():
-            self.check_in_loop.start()
-
-    def cog_unload(self):
-        self.check_in_loop.cancel()
 
     @staticmethod
     def _actor(target):
@@ -44,20 +38,13 @@ class Mentorship(commands.Cog):
             await target.response.defer(ephemeral=True)
 
     async def _reply(self, target, title, description, *, success=False, personal=False):
+        if personal and not isinstance(target, nextcord.Interaction):
+            title = 'Private Mentorship Records'
+            description = 'Use `/mentor engagements` or `/mentor history` for a private response in the server.'
         builder = success_embed if success else info_embed
         embed = await builder(
             title, clip_text(description, 3000), user=self._actor(target), contributor_source=__name__
         )
-        if personal and not isinstance(target, nextcord.Interaction):
-            result = await outbound.dm(
-                self._actor(target), kind='mentorship_private_records', embed=embed, essential=True
-            )
-            await self._reply(
-                target,
-                'Private Mentorship Records',
-                'Sent in DM.' if result.ok else 'Unable to DM your records. Use the slash command for private output.',
-            )
-            return
         await safe_send(target, embed=embed, ephemeral=True)
 
     async def _assign_registration_role(self, guild, member, role_name: str) -> tuple[bool, str]:
@@ -101,7 +88,7 @@ class Mentorship(commands.Cog):
         await self._reply(
             target,
             'Registration Complete',
-            f'{text}\n{role_message}\nReminders are opt-in via `/mentor reminders`.',
+            f'{text}\n{role_message}\nKeep mentorship discussions in the match thread.',
             success=True,
         )
 
@@ -122,15 +109,31 @@ class Mentorship(commands.Cog):
             text += f'\nMore results: page {page + 1}.' if page < 1000 else '\nPage limit reached.'
         await self._reply(target, 'Available Mentors', text)
 
-    async def _notify(self, guild, user_id, title, description):
-        member = guild.get_member(int(user_id))
-        if member is None:
-            return
-        embed = await info_embed(title, description, user=member, contributor_source=__name__)
-        try:
-            await outbound.dm(member, kind='mentorship_update', embed=embed)
-        except Exception as exc:
-            logger.warning('Optional mentorship notification failed: %s', type(exc).__name__)
+    async def _discussion_channel(self, guild, *participants) -> nextcord.TextChannel:
+        settings = await guild_settings_service.get_settings(guild.id)
+        channel = guild.get_channel(settings.mentorship_channel_id) if settings.mentorship_channel_id else None
+        if not isinstance(channel, nextcord.TextChannel) or channel.type != nextcord.ChannelType.text:
+            raise ValidationError('Ask staff to configure a dedicated Mentorship Channel in `/setup`.')
+        for member in participants:
+            if not isinstance(member, nextcord.Member) or member.guild.id != guild.id:
+                raise ValidationError('Both participants must be members of this server.')
+            perms = channel.permissions_for(member)
+            if not (perms.view_channel and perms.send_messages_in_threads):
+                raise ValidationError('Both participants need access to the Mentorship Channel and its threads.')
+        bot_perms = channel.permissions_for(guild.me)
+        if not all(
+            (
+                bot_perms.view_channel,
+                bot_perms.send_messages,
+                bot_perms.create_public_threads,
+                bot_perms.send_messages_in_threads,
+                bot_perms.manage_threads,
+            )
+        ):
+            raise ValidationError(
+                'The bot needs permission to send, create and manage threads in the Mentorship Channel.'
+            )
+        return channel
 
     async def _request(self, target, mentor, category, message=''):
         guild_id = self._guild(target)
@@ -139,21 +142,22 @@ class Mentorship(commands.Cog):
         await self._defer(target)
         actor = self._actor(target)
         category = category.strip().lower().replace(' ', '_')
+        channel = await self._discussion_channel(target.guild, actor, mentor)
         row = await self.mentorship_service.create_mentorship_request(
             guild_id, str(mentor.id), str(actor.id), category, message
         )
         await self._reply(
             target,
             'Request Recorded',
-            f'Mentorship `M{row["id"]}` is pending mentor acceptance. DM delivery is not guaranteed.',
+            f'Mentorship `M{row["id"]}` is pending mentor acceptance. The mentor can review it privately with `/mentor engagements`.',
             success=True,
         )
-        await self._notify(
-            target.guild,
-            mentor.id,
-            'Mentorship Request',
-            f'<@{actor.id}> requested {category} mentorship (`M{row["id"]}`) in {clip_text(target.guild.name, 120)}. '
-            f'\n{clip_text(row["request_message"], 1000)}\nUse `/mentor accept` for this member in that server.',
+        await outbound.send(
+            channel,
+            kind='mentorship_request',
+            content=f'<@{mentor.id}> You have a mentorship request. Open `/mentor engagements` to review it.',
+            allowed_mentions=nextcord.AllowedMentions(everyone=False, roles=False, users=[mentor]),
+            dedupe_key=f'mentorship-request:{guild_id}:{row["id"]}',
         )
 
     async def _accept(self, target, mentee):
@@ -163,9 +167,31 @@ class Mentorship(commands.Cog):
         row = await self.mentorship_service.find_live_pair(guild_id, str(actor.id), str(mentee.id), 'pending')
         if row is None:
             raise ValidationError('No pending request for you as mentor in this server.')
-        await self.mentorship_service.transition(guild_id, row['id'], str(actor.id), 'accept')
-        await self._reply(target, 'Mentorship Accepted', f'Mentorship `M{row["id"]}` is active.', success=True)
-        await self._notify(target.guild, mentee.id, 'Mentorship Accepted', f'Mentorship M{row["id"]} is now active.')
+        channel = await self._discussion_channel(target.guild, actor, mentee)
+        try:
+            thread = await channel.create_thread(
+                name=f'Mentorship M{row["id"]}', type=nextcord.ChannelType.public_thread
+            )
+        except nextcord.HTTPException as exc:
+            raise ValidationError('Could not open the discussion thread. The request is still pending.') from exc
+        try:
+            await self.mentorship_service.transition(
+                guild_id, row['id'], str(actor.id), 'accept', discussion_thread_id=thread.id
+            )
+        except Exception:
+            try:
+                await thread.delete()
+            except nextcord.HTTPException:
+                logger.warning('Could not remove unused mentorship thread %s', thread.id)
+            raise
+        await self._reply(target, 'Mentorship Accepted', f'Use {thread.mention} for this mentorship.', success=True)
+        await outbound.send(
+            thread,
+            kind='mentorship_thread',
+            content=f'<@{actor.id}> <@{mentee.id}> Keep your mentorship discussion in this staff-visible thread.',
+            allowed_mentions=nextcord.AllowedMentions(everyone=False, roles=False, users=[actor, mentee]),
+            dedupe_key=f'mentorship-thread:{guild_id}:{row["id"]}',
+        )
 
     @staticmethod
     def _id(value: str):
@@ -191,14 +217,6 @@ class Mentorship(commands.Cog):
         await self._reply(
             target, 'Mentorship Closed', f'M{row["id"]}: {row["status"]} / {row["outcome"]}.\n{credit}', success=True
         )
-        other = (
-            row['mentee_discord_id']
-            if row['mentor_discord_id'] == str(self._actor(target).id)
-            else row['mentor_discord_id']
-        )
-        await self._notify(
-            target.guild, other, 'Mentorship Closed', f'M{row["id"]}: {row["status"]} / {row["outcome"]}.\n{credit}'
-        )
 
     async def _complete(self, target, mentee):
         guild_id = self._guild(target)
@@ -212,6 +230,9 @@ class Mentorship(commands.Cog):
 
     async def _engagements(self, target, page=1, *, legacy=False):
         guild_id = None if legacy else self._guild(target)
+        if not isinstance(target, nextcord.Interaction):
+            await self._reply(target, 'Private Mentorship Records', '', personal=True)
+            return
         await self._defer(target)
         rows = await self.mentorship_service.get_user_mentorships(str(self._actor(target).id), guild_id, page)
         text = (
@@ -228,6 +249,8 @@ class Mentorship(commands.Cog):
                 else row['mentor_discord_id']
             )
             text += f'Partner: <@{other}>\n' if other else 'Partner unavailable in legacy record.\n'
+            if not legacy and row.get('discussion_thread_id'):
+                text += f'Discussion: <#{row["discussion_thread_id"]}>\n'
             if not legacy and row['status'] == 'pending':
                 text += f'Request: {clip_text(row["request_message"], 180)}\n'
         if not rows:
@@ -259,26 +282,13 @@ class Mentorship(commands.Cog):
             success=True,
         )
 
-    async def _reminders(self, target, enabled):
-        guild_id = self._guild(target)
-        await self._defer(target)
-        await self.mentorship_service.set_reminders(guild_id, str(self._actor(target).id), enabled)
-        await self._reply(
-            target,
-            'Reminder Preference Saved',
-            'Opted in; first check-in is no sooner than seven days from now.'
-            if enabled
-            else 'Check-in reminders disabled.',
-            success=True,
-        )
-
     async def _help(self, target):
         await self._reply(
             target,
             'Mentorship Commands',
-            'Guild-scoped, opt-in mentorship. `/mentor` and `!mentor`: register, apply, list, request, accept, complete, end, cancel, engagements, history, stats, availability, reminders.\n'
+            'Guild-scoped, opt-in mentorship. `/mentor` and `!mentor`: register, apply, list, request, accept, complete, end, cancel, engagements, history, stats, availability.\n'
             'Mentor certifies successful completion (50/25 XP once); either participant may cancel. Roles are optional decoration.\n'
-            'Use M-prefixed canonical IDs; old match IDs are read-only archive. Reminders default off.',
+            'Use M-prefixed canonical IDs; old match IDs are read-only archive. Keep discussions in the staff-visible match thread.',
         )
 
     @nextcord.slash_command(name='mentor', description='Guild-scoped opt-in mentorship')
@@ -365,11 +375,6 @@ class Mentorship(commands.Cog):
     async def mentor_availability(self, interaction: nextcord.Interaction, available: bool):
         await self._availability(interaction, available)
 
-    @mentor.subcommand(name='reminders', description='Opt in/out of weekly check-in DMs (default off)')
-    @safe_slash_command(requires_db=True)
-    async def mentor_reminders(self, interaction: nextcord.Interaction, enabled: bool):
-        await self._reminders(interaction, enabled)
-
     @commands.group(name='mentor', invoke_without_command=True)
     async def mentor_prefix(self, ctx):
         await self._help(ctx)
@@ -440,57 +445,6 @@ class Mentorship(commands.Cog):
     @safe_command(requires_db=True)
     async def mentor_availability_prefix(self, ctx, available: bool):
         await self._availability(ctx, available)
-
-    @mentor_prefix.command(name='reminders')
-    @safe_command(requires_db=True)
-    async def mentor_reminders_prefix(self, ctx, enabled: bool):
-        await self._reminders(ctx, enabled)
-
-    @tasks.loop(hours=24)
-    @safe_background_task(name='mentorship_checkins')
-    async def check_in_loop(self):
-        service = self.mentorship_service
-        rows = await service.due_reminders()
-        groups: dict[tuple[int, int, int, str], list] = {}
-        for row in rows:
-            groups.setdefault((row['guild_id'], row['user_id'], row['revision'], row['discord_id']), []).append(row)
-        failures = 0
-        for guild_id, user_id, revision, discord_id in groups:
-            from src.services.guild_modules_service import guild_modules_service
-
-            if not await guild_modules_service.enabled(guild_id, 'mentorship'):
-                continue
-            if not await service.claim_reminder(guild_id, user_id, revision):
-                continue
-            guild = self.bot.get_guild(guild_id)
-            member = guild.get_member(int(discord_id)) if guild else None
-            if member is None:
-                continue
-            embed = await info_embed(
-                'Mentorship Check-in',
-                'You opted in to check-ins for this server. Use `/mentor engagements` to view current status; `/mentor reminders false` to opt out.',
-                user=member,
-                contributor_source=__name__,
-            )
-            matches = await service.current_reminder_matches(guild_id, user_id, revision)
-            if not matches:
-                continue
-            for match in matches[:10]:
-                embed.add_field(name=f'M{match["id"]}', value=clip_text(match['category'], 100), inline=False)
-            result = await outbound.dm(
-                member,
-                kind='mentorship_checkin',
-                embed=embed,
-                dedupe_key=f'mentorship-reminder:{guild_id}:{user_id}:{revision}:{matches[0]["id"]}',
-            )
-            await service.finish_reminder(guild_id, user_id, revision, result.ok)
-            failures = 0 if result.ok else failures + 1
-            if failures >= 3:
-                break
-
-    @check_in_loop.before_loop
-    async def before_check_in(self):
-        await self.bot.wait_until_ready()
 
 
 def setup(bot):

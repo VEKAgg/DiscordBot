@@ -92,26 +92,44 @@ async def test_registration_and_apply_have_prefix_slash_parity(monkeypatch, mock
     register.assert_awaited_with(mock_context, 'mentor', 'Python', 'Bio', ['programming'])
 
 
-async def test_revoked_reminder_generation_never_sends(monkeypatch, mock_bot, mock_user):
+async def test_accept_uses_staff_visible_thread_and_never_dms(monkeypatch, mock_bot):
+    from nextcord import ChannelType
+
     cog = module.Mentorship(mock_bot)
-    rows = [dict(guild_id=77, user_id=9, revision=3, discord_id='123', id=1, category='programming')]
-    monkeypatch.setattr(cog.mentorship_service, 'due_reminders', AsyncMock(return_value=rows))
-    monkeypatch.setattr(cog.mentorship_service, 'claim_reminder', AsyncMock(return_value=True))
-    monkeypatch.setattr(cog.mentorship_service, 'current_reminder_matches', AsyncMock(return_value=[]))
-    monkeypatch.setattr(mock_bot, 'get_guild', lambda _gid: SimpleNamespace(get_member=lambda _uid: mock_user))
-    send = AsyncMock()
-    monkeypatch.setattr(module.outbound, 'dm', send)
-    await cog.check_in_loop.coro(cog)
-    send.assert_not_awaited()
+    guild = SimpleNamespace(id=77)
+    actor = SimpleNamespace(id=123)
+    mentee = SimpleNamespace(id=456)
+    target = SimpleNamespace(guild=guild, author=actor)
+    thread = SimpleNamespace(id=890, mention='<#890>', delete=AsyncMock())
+    channel = SimpleNamespace(create_thread=AsyncMock(return_value=thread))
+    monkeypatch.setattr(cog, '_discussion_channel', AsyncMock(return_value=channel))
+    monkeypatch.setattr(cog, '_reply', AsyncMock())
+    monkeypatch.setattr(cog.mentorship_service, 'find_live_pair', AsyncMock(return_value={'id': 2}))
+    transition = AsyncMock()
+    monkeypatch.setattr(cog.mentorship_service, 'transition', transition)
+    dm, send = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(module.outbound, 'dm', dm)
+    monkeypatch.setattr(module.outbound, 'send', send)
+
+    await cog._accept(target, mentee)
+    channel.create_thread.assert_awaited_once_with(name='Mentorship M2', type=ChannelType.public_thread)
+    transition.assert_awaited_once_with(77, 2, '123', 'accept', discussion_thread_id=890)
+    assert send.await_args.args == (thread,)
+    dm.assert_not_awaited()
+
+    transition.side_effect = ValidationError('Request changed')
+    with pytest.raises(ValidationError, match='Request changed'):
+        await cog._accept(target, mentee)
+    thread.delete.assert_awaited_once()
+    send.assert_awaited_once()
 
 
-async def test_personal_prefix_records_never_fall_back_to_public(monkeypatch, mock_bot, mock_context):
+async def test_personal_prefix_records_are_not_sent_publicly_or_by_dm(monkeypatch, mock_bot, mock_context):
     cog = module.Mentorship(mock_bot)
-    dm = AsyncMock(return_value=SimpleNamespace(ok=False))
-    public = AsyncMock()
+    dm, public = AsyncMock(), AsyncMock()
     monkeypatch.setattr(module.outbound, 'dm', dm)
     monkeypatch.setattr(module, 'safe_send', public)
     await cog._reply(mock_context, 'Records', 'private-request-message', personal=True)
-    dm.assert_awaited_once()
+    dm.assert_not_awaited()
     public.assert_awaited_once()
     assert 'private-request-message' not in public.call_args.kwargs['embed'].description

@@ -11,7 +11,6 @@ import pytest
 
 from src.cogs.external.export import ChatExport
 from src.cogs.marketplace.marketplace import Marketplace
-from src.cogs.mentorship import Mentorship
 from src.cogs.resources.feeds import Feeds
 from src.core.runtime_state import runtime_state
 from src.utils.outbound import SendOutcome, SendStatus
@@ -30,7 +29,6 @@ def sender(monkeypatch):
     monkeypatch.setattr('src.cogs.marketplace.marketplace.image_store.capture_attachments', AsyncMock(return_value=0))
     for module in (
         'marketplace.marketplace',
-        'mentorship',
         'resources.feeds',
         'external.export',
     ):
@@ -50,31 +48,6 @@ def sender(monkeypatch):
 )
 def test_forum_price_requires_explicit_valid_amount(title, body, price):
     assert Marketplace._forum_price(title, body) == price
-
-
-async def test_checkin_digest_uses_joined_users_and_is_bounded(monkeypatch, mock_user, sender):
-    rows = [
-        {
-            'id': i,
-            'category': 'programming',
-            'guild_id': 77,
-            'user_id': 5,
-            'revision': 1,
-            'discord_id': str(mock_user.id),
-        }
-        for i in range(12)
-    ]
-    guild = SimpleNamespace(get_member=lambda uid: mock_user if uid == mock_user.id else None)
-    cog = Mentorship(SimpleNamespace(get_guild=lambda gid: guild if gid == 77 else None))
-    monkeypatch.setattr(cog.mentorship_service, 'due_reminders', AsyncMock(return_value=rows))
-    monkeypatch.setattr(cog.mentorship_service, 'claim_reminder', AsyncMock(return_value=True))
-    monkeypatch.setattr(cog.mentorship_service, 'current_reminder_matches', AsyncMock(return_value=rows))
-    finished = AsyncMock()
-    monkeypatch.setattr(cog.mentorship_service, 'finish_reminder', finished)
-    await cog.check_in_loop.coro(cog)
-    sender.dm.assert_awaited_once()
-    assert len(sender.dm.call_args.kwargs['embed'].fields) == 10
-    finished.assert_awaited_once_with(77, 5, 1, True)
 
 
 async def test_latest_cooldown_collapses_repeated_requests(monkeypatch, mock_interaction, sender):

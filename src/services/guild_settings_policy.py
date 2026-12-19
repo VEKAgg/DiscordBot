@@ -13,6 +13,7 @@ CHANNEL_SETTINGS: dict[str, tuple[str, str, str]] = {
     'commands': ('Commands Channel', 'public_commands_channel_id', 'Public bot commands channel'),
     'welcome': ('Welcome Channel', 'welcome_channel_id', 'New member welcome channel'),
     'leaderboard': ('Leaderboard Channel', 'leaderboard_channel_id', 'Auto-updating leaderboard channel'),
+    'mentorship': ('Mentorship Channel', 'mentorship_channel_id', 'Staff-visible mentorship discussions'),
     'marketplace': ('Marketplace Channel', 'marketplace_channel_id', 'Where new marketplace listings are posted'),
 }
 
@@ -56,13 +57,14 @@ TOGGLE_SETTINGS: dict[str, tuple[str, str, str]] = {
     'presence_tracking': (
         'Activity Tracking',
         'presence_tracking_enabled',
-        'Track games, coding apps and streaming time for stats (on by default; members can /privacy optout; no music)',
+        'Count gaming, coding and streaming minutes for stats only (no names or XP; members can /privacy optout)',
     ),
 }
 
 TEXT_TYPES: tuple[str, ...] = ('text', 'news')
 CHANNEL_TYPES: dict[str, tuple[str, ...]] = {
     'marketplace': (*TEXT_TYPES, 'forum'),
+    'mentorship': ('text',),
 }
 
 # Numeric settings: column -> (min, max)

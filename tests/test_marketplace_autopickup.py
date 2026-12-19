@@ -383,7 +383,7 @@ async def test_prompt_mention_is_limited_to_the_author(monkeypatch, mock_bot, mo
 
 
 def _interaction(mock_interaction, answer, message_id=100):
-    mock_interaction.data = {'custom_id': f'mpc:{answer}:{message_id}'}
+    mock_interaction.data = {'custom_id': f'mpc-own:{answer}:{message_id}'}
     mock_interaction.response.defer = AsyncMock()
     return mock_interaction
 
