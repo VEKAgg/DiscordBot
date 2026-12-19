@@ -89,9 +89,13 @@ async def _principal(request: Request, allow_service: bool, fresh: bool = False)
     if token is None:
         preauth_limiter.check(f'ip:{client_ip(request)}')
         raise ApiError(401, 'missing_token', 'Send a Discord OAuth token as "Authorization: Bearer …".')
-    # Unauthenticated tries are charged to the IP before we call Discord.
-    preauth_limiter.check(f'ip:{client_ip(request)}')
-    identity = await discord_client.identify(token, fresh=fresh)
+    # Only a token we still have to verify with Discord is charged to the IP (that call is what the
+    # pre-auth limit protects). A token verified in the last minute counts against its user only, so a
+    # dashboard page that refreshes while a job runs doesn't use up the IP's budget.
+    identity = None if fresh else discord_client.cached_identity(token)
+    if identity is None:
+        preauth_limiter.check(f'ip:{client_ip(request)}')
+        identity = await discord_client.identify(token, fresh=fresh)
     client_limiter.check(f'user:{identity.user.id}')
     return Principal(kind='user', identity=identity)
 

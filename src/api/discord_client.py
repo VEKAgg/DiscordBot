@@ -192,6 +192,10 @@ class DiscordClient:
         except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError):
             raise ApiError(503, 'member_lookup_unavailable', 'Could not read this server’s members.') from None
 
+    def cached_identity(self, token: str) -> Identity | None:
+        """The identity verified for this token in the last minute, without calling Discord."""
+        return self._cache.get(hashlib.sha256(token.encode()).hexdigest())
+
     async def identify(self, token: str, *, fresh: bool = False) -> Identity:
         key = hashlib.sha256(token.encode()).hexdigest()
         if not fresh:

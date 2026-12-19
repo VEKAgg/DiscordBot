@@ -168,6 +168,34 @@ def _as(ident: Identity):
 
 
 @pytest.mark.usefixtures('api_db')
+async def test_cached_sessions_do_not_use_the_ip_pre_auth_budget(app, monkeypatch):
+    """A verified token is limited per user; only Discord verifications count against the IP."""
+    ident = identity({GUILD: MANAGE_GUILD})
+    monkeypatch.setattr(auth_module, 'preauth_limiter', RateLimiter(10))
+    monkeypatch.setattr(auth_module, 'client_limiter', RateLimiter(1000))
+    lookups = AsyncMock(return_value=ident)
+    cache: dict[str, Identity] = {}
+
+    async def identify(token, *, fresh=False):  # noqa: ARG001
+        cache[token] = await lookups(token)
+        return cache[token]
+
+    headers = {'Authorization': 'Bearer t'}
+    with (
+        patch.object(auth_module.discord_client, 'identify', side_effect=identify),
+        patch.object(auth_module.discord_client, 'cached_identity', side_effect=cache.get),
+    ):
+        async with await _client(app) as c:
+            codes = [(await c.get('/v1/me', headers=headers)).status_code for _ in range(30)]
+            # New, unverified tokens from the same IP are still limited.
+            fresh_tokens = [
+                (await c.get('/v1/me', headers={'Authorization': f'Bearer new{i}'})).status_code for i in range(15)
+            ]
+    assert codes == [200] * 30 and lookups.await_count >= 1
+    assert 429 in fresh_tokens
+
+
+@pytest.mark.usefixtures('api_db')
 async def test_health_reports_db_and_bot(app):
     async with await _client(app) as c:
         r = await c.get('/v1/health')
