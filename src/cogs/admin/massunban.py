@@ -192,6 +192,29 @@ Thank you for your understanding."""
 # ============================================================
 
 
+BAN_PAGE_SIZE = 1000  # Discord's maximum per request
+
+
+async def list_all_bans(guild: nextcord.Guild) -> list:
+    """Every ban in the server, one request per 1000.
+
+    nextcord 3.2's ``guild.bans(limit=None)`` without ``before``/``after`` requests the first page
+    again and again once a server has 1000+ bans, so it never finishes (RL India, December 2026).
+    Paging by ``after`` (ascending user IDs) walks the list once.
+    """
+    bans: list = []
+    after = 0
+    while True:
+        page = [ban async for ban in guild.bans(limit=BAN_PAGE_SIZE, after=nextcord.Object(id=after))]
+        bans.extend(page)
+        if len(page) < BAN_PAGE_SIZE:
+            return bans
+        last = max(ban.user.id for ban in page)
+        if last <= after:  # Discord didn't move forward: stop rather than loop
+            return bans
+        after = last
+
+
 def match_bans(
     bans: list,
     audit_records: dict[str, dict],
@@ -505,7 +528,7 @@ class MassUnban(commands.Cog):
     async def _preview_dashboard_job(self, guild: nextcord.Guild, job, claim) -> None:
         job_id = job['id']
         try:
-            bans = [ban async for ban in guild.bans(limit=None)]
+            bans = await list_all_bans(guild)
         except (nextcord.Forbidden, nextcord.HTTPException):
             await self._fail_preview(job_id, claim, 'cannot_list_bans')
             return
@@ -805,7 +828,7 @@ class MassUnban(commands.Cog):
             return None
 
         try:
-            bans = [ban async for ban in guild.bans(limit=None)]
+            bans = await list_all_bans(guild)
         except (nextcord.Forbidden, nextcord.HTTPException):
             embed = await error_embed(
                 'Missing Permission', 'I need the **Ban Members** permission to list bans.', contributor_source=__name__

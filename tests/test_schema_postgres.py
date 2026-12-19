@@ -938,7 +938,7 @@ async def test_bot_previews_dashboard_massunban_once_and_honours_cancel(migrated
         guild_id,
     )
 
-    async def bans(limit=None):  # noqa: ARG001
+    async def bans(limit=None, after=None):  # noqa: ARG001
         for uid in (501, 502, 503):
             yield SimpleNamespace(user=SimpleNamespace(id=uid), reason=None)
 

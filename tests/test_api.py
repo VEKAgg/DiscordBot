@@ -753,7 +753,7 @@ async def test_stale_preview_claim_cannot_commit(api_db):
         GUILD,
     )
 
-    async def bans(limit=None):  # noqa: ARG001
+    async def bans(limit=None, after=None):  # noqa: ARG001
         # While we list bans, the job is requeued and claimed again by another handler.
         await api_db.execute('UPDATE massunban_jobs SET claimed_at = clock_timestamp() WHERE id = $1', job_id)
         yield SimpleNamespace(user=SimpleNamespace(id=777), reason=None)
@@ -834,7 +834,7 @@ async def test_preview_error_fails_the_job_instead_of_leaving_it_stuck(api_db):
         GUILD,
     )
 
-    async def bans(limit=None):  # noqa: ARG001
+    async def bans(limit=None, after=None):  # noqa: ARG001
         yield SimpleNamespace(user=SimpleNamespace(id=777), reason=None)
 
     guild = MagicMock()
