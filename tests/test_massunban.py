@@ -131,3 +131,23 @@ async def test_job_stops_after_first_403(mock_bot, _reset_runtime_state):
     sql = db.execute.await_args.args[0]
     assert "status = 'failed'" in sql and 'forbidden' in sql
     assert 1 not in cog._active_jobs
+
+
+async def test_list_all_bans_pages_past_1000_without_repeating():
+    """nextcord's bans(limit=None) re-reads the first page forever at 1000+ bans; ours walks by `after`."""
+    from types import SimpleNamespace
+
+    from src.cogs.admin.massunban import list_all_bans
+
+    ids = list(range(1, 2501))
+    calls = []
+
+    async def bans(limit=None, after=None):
+        calls.append(after.id)
+        for uid in [i for i in ids if i > after.id][:limit]:
+            yield SimpleNamespace(user=SimpleNamespace(id=uid), reason=None)
+
+    guild = SimpleNamespace(bans=bans)
+    result = await list_all_bans(guild)  # type: ignore[arg-type]
+    assert [b.user.id for b in result] == ids
+    assert calls == [0, 1000, 2000]
