@@ -66,6 +66,25 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+_ERROR_TEXT = {
+    'cannot_list_bans': "VEKA couldn't read the server's ban list. Check that it has the Ban Members permission.",
+    'preview_failed': 'Counting the bans failed. Try again.',
+}
+
+
+def _job_error(meta: dict) -> str | None:
+    """A short reason the dashboard shows under a failed or cancelled job."""
+    if meta.get('forbidden'):
+        return str(meta['forbidden'])
+    if meta.get('error'):
+        return _ERROR_TEXT.get(meta['error'], str(meta['error']))
+    if meta.get('cancelled_by_restart'):
+        return 'VEKA restarted before this job was confirmed. Start it again.'
+    if meta.get('expired'):
+        return 'Expired: it was not confirmed in time.'
+    return None
+
+
 def _job(row) -> dict:
     meta = row['metadata'] if isinstance(row['metadata'], dict) else json.loads(row['metadata'] or '{}')
     return {
@@ -87,7 +106,7 @@ def _job(row) -> dict:
         'dm_reachable': meta.get('dm_reachable'),
         'total_bans': meta.get('total_bans'),
         'unaudited': meta.get('unaudited'),
-        'error': meta.get('error') or meta.get('forbidden'),
+        'error': _job_error(meta),
         'created_at': row['created_at'].isoformat() if row['created_at'] else None,
         'completed_at': row['completed_at'].isoformat() if row['completed_at'] else None,
     }
