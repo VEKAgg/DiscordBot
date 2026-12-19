@@ -399,14 +399,18 @@ class MassUnban(commands.Cog):
                 failed = True
                 logger.error('Failed to resume job %s', job['id'], exc_info=True)
 
-        # Jobs interrupted while waiting for confirmation are cancelled; the runner sees it in /massunban recent.
+        # Discord-started jobs waiting on a button die with the process: cancel them (the runner sees it in
+        # /massunban recent). Dashboard jobs keep their state in the database and unban nobody until confirmed
+        # twice, so a restart only puts an interrupted preview back in the queue (process_dashboard_jobs).
         try:
             await db.execute(
                 """UPDATE massunban_jobs SET status = 'cancelled', completed_at = NOW(),
                        metadata = COALESCE(metadata, '{}'::jsonb) || '{"cancelled_by_restart": true}'::jsonb
-                   WHERE status IN ('pending', 'confirming')
-                      OR (status IN ('requested', 'previewing', 'awaiting_confirmation')
-                          AND created_at < NOW() - INTERVAL '1 hour')"""
+                   WHERE status IN ('pending', 'confirming')"""
+            )
+            await db.execute(
+                """UPDATE massunban_jobs SET status = 'requested', claimed_at = NULL
+                   WHERE source = 'dashboard' AND status = 'previewing'"""
             )
         except Exception:
             failed = True
@@ -422,12 +426,15 @@ class MassUnban(commands.Cog):
         """Handle every dashboard job waiting for the bot (called after the cache listener reconnects)."""
         if not runtime_state.db_available:
             return
-        # Abandoned dashboard confirmations would block the guild (one job at a time): expire them.
+        # Abandoned dashboard confirmations would block the guild (one job at a time): expire them an hour
+        # after the count was shown (claimed_at marks the preview). A request the bot never got to (it was
+        # offline) still gets counted when it is back, unless it is a day old.
         await db.execute(
             """UPDATE massunban_jobs SET status = 'cancelled', completed_at = NOW(), confirm_token_hash = NULL,
                    metadata = COALESCE(metadata, '{}'::jsonb) || '{"expired": true}'::jsonb
-               WHERE source = 'dashboard' AND status IN ('requested', 'awaiting_confirmation')
-                 AND created_at < NOW() - INTERVAL '1 hour'"""
+               WHERE source = 'dashboard'
+                 AND ((status = 'awaiting_confirmation' AND COALESCE(claimed_at, created_at) < NOW() - INTERVAL '1 hour')
+                      OR (status = 'requested' AND created_at < NOW() - INTERVAL '1 day'))"""
         )
         # A preview interrupted by a crash/restart goes back to the queue.
         await db.execute(
@@ -478,15 +485,29 @@ class MassUnban(commands.Cog):
         if claim is None:
             return
         try:
+            await self._preview_dashboard_job(guild, job, claim)
+        except asyncio.CancelledError:
+            raise  # shutdown: the restart puts the preview back in the queue
+        except Exception:
+            logger.error('Mass unban preview for job %s failed', job_id, exc_info=True)
+            await self._fail_preview(job_id, claim, 'preview_failed')
+
+    async def _fail_preview(self, job_id: int, claim, error: str) -> None:
+        await db.execute(
+            """UPDATE massunban_jobs SET status = 'failed', completed_at = NOW(),
+                   metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('error', $3::text)
+               WHERE id = $1 AND status = 'previewing' AND claimed_at = $2""",
+            job_id,
+            claim,
+            error,
+        )
+
+    async def _preview_dashboard_job(self, guild: nextcord.Guild, job, claim) -> None:
+        job_id = job['id']
+        try:
             bans = [ban async for ban in guild.bans(limit=None)]
         except (nextcord.Forbidden, nextcord.HTTPException):
-            await db.execute(
-                """UPDATE massunban_jobs SET status = 'failed', completed_at = NOW(),
-                       metadata = COALESCE(metadata, '{}'::jsonb) || '{"error": "cannot_list_bans"}'::jsonb
-                   WHERE id = $1 AND status = 'previewing' AND claimed_at = $2""",
-                job_id,
-                claim,
-            )
+            await self._fail_preview(job_id, claim, 'cannot_list_bans')
             return
         audit_records = await self._fetch_audit_records(guild.id)
         matched, no_audit = match_bans(

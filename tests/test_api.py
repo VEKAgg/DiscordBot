@@ -767,6 +767,85 @@ async def test_stale_preview_claim_cannot_commit(api_db):
     assert await api_db.fetchval('SELECT COUNT(*) FROM massunban_job_items WHERE job_id = $1', job_id) == 0
 
 
+async def test_restart_requeues_dashboard_preview_instead_of_cancelling(api_db):
+    """A restart must not cancel a dashboard job that hasn't unbanned anyone (RL India job 1, 2026-12-17)."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.cogs.admin.massunban import MassUnban
+    from src.core.runtime_state import runtime_state
+
+    runtime_state.db_available = True  # restored by the conftest fixture
+    await api_db.execute('DELETE FROM massunban_jobs WHERE guild_id = $1', GUILD)
+    job_id = await api_db.fetchval(
+        """INSERT INTO massunban_jobs (guild_id, requested_by, status, source, start_datetime, end_datetime,
+                                       include_unaudited, created_at, claimed_at)
+           VALUES ($1, 1, 'previewing', 'dashboard', '2024-01-01', '2025-01-01', TRUE,
+                   NOW() - INTERVAL '2 hours', NOW() - INTERVAL '20 minutes') RETURNING id""",
+        GUILD,
+    )
+    bot = MagicMock()
+    bot.wait_until_ready = AsyncMock()
+    await MassUnban(bot)._resume_incomplete_jobs()
+    row = await api_db.fetchrow('SELECT status, claimed_at FROM massunban_jobs WHERE id = $1', job_id)
+    assert row['status'] == 'requested' and row['claimed_at'] is None
+
+
+async def test_dashboard_expiry_spares_requests_the_bot_never_counted(api_db):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from src.cogs.admin.massunban import MassUnban
+    from src.core.runtime_state import runtime_state
+
+    runtime_state.db_available = True  # restored by the conftest fixture
+    await api_db.execute('DELETE FROM massunban_jobs WHERE guild_id = $1', GUILD)
+    cog = MassUnban(MagicMock())
+    patch.object(cog, 'handle_dashboard_job', AsyncMock()).start()  # only the expiry is under test
+    waiting = await api_db.fetchval(
+        """INSERT INTO massunban_jobs (guild_id, requested_by, status, source, start_datetime, end_datetime,
+                                       created_at)
+           VALUES ($1, 1, 'requested', 'dashboard', '2024-01-01', '2025-01-01', NOW() - INTERVAL '2 hours')
+           RETURNING id""",
+        GUILD,
+    )
+    await cog.process_dashboard_jobs()
+    assert await api_db.fetchval('SELECT status FROM massunban_jobs WHERE id = $1', waiting) == 'requested'
+    # Counted 2 hours ago and never confirmed: expired.
+    await api_db.execute(
+        "UPDATE massunban_jobs SET status = 'awaiting_confirmation', claimed_at = NOW() - INTERVAL '2 hours' "
+        'WHERE id = $1',
+        waiting,
+    )
+    await cog.process_dashboard_jobs()
+    assert await api_db.fetchval('SELECT status FROM massunban_jobs WHERE id = $1', waiting) == 'cancelled'
+
+
+async def test_preview_error_fails_the_job_instead_of_leaving_it_stuck(api_db):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from src.cogs.admin.massunban import MassUnban
+
+    await api_db.execute('DELETE FROM massunban_jobs WHERE guild_id = $1', GUILD)
+    job_id = await api_db.fetchval(
+        """INSERT INTO massunban_jobs (guild_id, requested_by, status, source, start_datetime, end_datetime)
+           VALUES ($1, 1, 'requested', 'dashboard', '2024-01-01', '2025-01-01') RETURNING id""",
+        GUILD,
+    )
+
+    async def bans(limit=None):  # noqa: ARG001
+        yield SimpleNamespace(user=SimpleNamespace(id=777), reason=None)
+
+    guild = MagicMock()
+    guild.id = GUILD
+    guild.bans = bans
+    bot = MagicMock()
+    bot.get_guild.return_value = guild
+    with patch('src.cogs.admin.massunban.match_bans', side_effect=RuntimeError('boom')):
+        await MassUnban(bot).handle_dashboard_job(job_id)
+    row = await api_db.fetchrow('SELECT status, metadata FROM massunban_jobs WHERE id = $1', job_id)
+    assert row['status'] == 'failed' and 'preview_failed' in str(row['metadata'])
+
+
 def _dt(y, m, d):
     from datetime import UTC, datetime
 
