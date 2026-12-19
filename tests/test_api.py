@@ -370,7 +370,7 @@ async def test_massunban_two_step_confirmation(app, api_db):
     headers = {'Authorization': 'Bearer t'}
     requester = identity({GUILD: MANAGE_GUILD | BAN_MEMBERS, OTHER: MANAGE_GUILD | BAN_MEMBERS}, uid=111)
     other_mod = identity({GUILD: MANAGE_GUILD | BAN_MEMBERS}, uid=222)
-    body = {'start': '2024-01-01T00:00:00Z', 'end': '2024-12-31T00:00:00Z'}
+    body = {'start': '2024-01-01T00:00:00Z', 'end': '2024-12-31T00:00:00Z', 'reason': 'raid cleanup'}
     async with await _client(app) as c:
         with _as(identity({GUILD: MANAGE_GUILD})):
             no_ban_perm = await c.post(f'/v1/guilds/{GUILD}/massunban/jobs', headers=headers, json=body)
@@ -378,6 +378,8 @@ async def test_massunban_two_step_confirmation(app, api_db):
             created = await c.post(f'/v1/guilds/{GUILD}/massunban/jobs', headers=headers, json=body)
             duplicate = await c.post(f'/v1/guilds/{GUILD}/massunban/jobs', headers=headers, json=body)
             job_id = created.json()['id']
+            listed = await c.get(f'/v1/guilds/{GUILD}/massunban/jobs', headers=headers)
+            assert next(j for j in listed.json()['items'] if j['id'] == job_id)['reason'] == 'raid cleanup'
             too_early = await c.post(
                 f'/v1/guilds/{GUILD}/massunban/jobs/{job_id}/confirm', headers=headers, json={'step': 1}
             )
@@ -958,6 +960,14 @@ async def test_feed_routes(app, api_db, monkeypatch):
             paused = await c.patch(f'/v1/guilds/{GUILD}/feeds/{fid}', headers=headers, json={'paused': True})
             null_name = await c.patch(f'/v1/guilds/{GUILD}/feeds/{fid}', headers=headers, json={'name': None})
             preview = await c.post(f'/v1/guilds/{GUILD}/feeds/{fid}/test', headers=headers)
+            healthy_retry = await c.post(f'/v1/guilds/{GUILD}/feeds/{fid}/retry', headers=headers)
+            await api_db.execute(
+                "UPDATE feed_subscriptions SET consecutive_failures = 4, next_retry_at = NOW() + INTERVAL '1 day', "
+                'last_polled_at = NOW() WHERE id = $1',
+                int(fid),
+            )
+            retried = await c.post(f'/v1/guilds/{GUILD}/feeds/{fid}/retry', headers=headers)
+            other_retry = await c.post(f'/v1/guilds/{OTHER}/feeds/{fid}/retry', headers=headers)
             idor = await c.delete(f'/v1/guilds/{OTHER}/feeds/{fid}', headers=headers)
             listed = await c.get(f'/v1/guilds/{GUILD}/feeds', headers=headers)
             removed = await c.delete(f'/v1/guilds/{GUILD}/feeds/{fid}', headers=headers)
@@ -968,6 +978,9 @@ async def test_feed_routes(app, api_db, monkeypatch):
     assert voice.status_code == 422 and bad_scheme.status_code == 422
     assert paused.json()['paused'] is True and null_name.status_code == 422
     assert preview.json()['entries'][0]['title'] == 'Post'
+    assert healthy_retry.status_code == 409 and other_retry.status_code == 404
+    assert retried.status_code == 200 and retried.json()['next_retry_at'] is None
+    assert retried.json()['consecutive_failures'] == 4  # kept: a still-broken feed backs off again
     assert idor.status_code == 404
     assert [f['id'] for f in listed.json()['items']] == [fid]
     assert removed.status_code == 204

@@ -144,6 +144,19 @@ async def remove_feed(
         raise ApiError(404, 'not_found', 'Subscription not found.')
 
 
+@router.post('/{subscription_id}/retry')
+async def retry_feed(
+    subscription_id: int = SubscriptionId, access: GuildAccess = guild_access(MANAGE_GUILD, fresh=True)
+) -> dict:
+    """A failing feed is checked at the next polling cycle instead of waiting out its backoff."""
+    row = await feed_service.retry_subscription(access.guild_id, subscription_id, actor=access.principal.audit_actor)
+    if row is None:
+        if await feed_service.get_subscription(access.guild_id, subscription_id) is None:
+            raise ApiError(404, 'not_found', 'Subscription not found.')
+        raise ApiError(409, 'not_failing', 'This feed is not failing.')
+    return _out(row)
+
+
 @router.post('/{subscription_id}/test')
 async def test_feed(subscription_id: int = SubscriptionId, access: GuildAccess = guild_access(MANAGE_GUILD)) -> dict:
     row = await feed_service.get_subscription(access.guild_id, subscription_id)
