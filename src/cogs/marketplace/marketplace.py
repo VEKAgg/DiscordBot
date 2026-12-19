@@ -33,7 +33,7 @@ logger = logging.getLogger('VEKA.marketplace')
 # ISO codes core accepts (settings.Currencies), plus the symbols people type.
 CURRENCY_CODES = 'AED|AUD|CAD|CHF|EGP|EUR|GBP|INR|MYR|PKR|QAR|SAR|SGD|USD|ZAR'
 CURRENCY_SYMBOLS = {'$': 'USD', '€': 'EUR', '£': 'GBP', '₹': 'INR'}
-PROMPT_PREFIX = 'mpc:'  # custom_id: mpc:<yes|no>:<message_id>
+PROMPT_PREFIX = 'mpc-own:'  # Only prompts displaying the ownership declaration can grant consent.
 PROMPT_MINUTES = 30
 CHECK_SUBMISSION = 'Check `/marketplace mylistings` here for its status.'
 RESUBMIT_POST = 'Use `/marketplace submit` in your original marketplace channel or forum post.'
@@ -487,6 +487,7 @@ class Marketplace(commands.Cog):
             guild_id=guild_id,
             content=(
                 f'{message.author.mention}, submit this post to VEKA? {audience} '
+                'By selecting Yes, you confirm: “I own this item.” '
                 f'Only you can consent. This prompt expires in {PROMPT_MINUTES} minutes.'
             ),
             view=view,
@@ -699,6 +700,7 @@ class Marketplace(commands.Cog):
         category: str,
         # Discord rejects the whole /marketplace command when a required option follows an optional one.
         currency: str = nextcord.SlashOption(description='Currency code for the price', required=True),
+        own_item: bool = nextcord.SlashOption(description='I own this item', required=True),
         description: str = '',
         public: bool = False,
         image: nextcord.Attachment | None = None,
@@ -708,6 +710,8 @@ class Marketplace(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True)
         try:
+            if own_item is not True:
+                raise ValueError('Confirm that you own this item before submitting it.')
             currency = currency.strip().upper()
             if currency not in await self.sync.currencies():
                 raise ValueError('Choose a currency currently supported by VEKA (see autocomplete).')
@@ -788,6 +792,7 @@ class Marketplace(commands.Cog):
     async def mp_submit(
         self,
         interaction,
+        own_item: bool = nextcord.SlashOption(description='I own this item', required=True),
         message_id: str | None = nextcord.SlashOption(
             description='Your message ID (not needed in a forum post)', default=None
         ),
@@ -795,6 +800,8 @@ class Marketplace(commands.Cog):
     ):
         await interaction.response.defer(ephemeral=True)
         try:
+            if own_item is not True:
+                raise ValueError('Confirm that you own this item before submitting it.')
             channel = interaction.channel
             forum = isinstance(channel, nextcord.Thread) and isinstance(channel.parent, nextcord.ForumChannel)
             if not interaction.guild or not (forum or isinstance(channel, nextcord.TextChannel)):

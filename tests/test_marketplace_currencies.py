@@ -96,7 +96,7 @@ async def test_manual_post_validates_against_current_policy(
     mock_interaction.id = 100
     mock_interaction.response.defer = AsyncMock()
     post = inspect.unwrap(Marketplace.mp_post.callback)
-    await post(cog, mock_interaction, 'Item', '10', '12345678-1234-1234-1234-123456789012', input_code)
+    await post(cog, mock_interaction, 'Item', '10', '12345678-1234-1234-1234-123456789012', input_code, True)
     if accepted:
         assert save.call_args.kwargs['currency'] == 'JPY'
     else:

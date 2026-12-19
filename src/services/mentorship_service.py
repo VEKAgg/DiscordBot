@@ -164,12 +164,23 @@ class MentorshipService:
             )
         return dict(row)
 
-    async def transition(self, guild_id: int, mentorship_id: int, actor: str, action: str, outcome: str = 'successful'):
+    async def transition(
+        self,
+        guild_id: int,
+        mentorship_id: int,
+        actor: str,
+        action: str,
+        outcome: str = 'successful',
+        *,
+        discussion_thread_id: int | None = None,
+    ):
         _guild(guild_id)
         if type(mentorship_id) is not int or not 0 < mentorship_id < 2**31:
             raise ValidationError('Use a valid canonical mentorship ID.')
         if action not in {'accept', 'end'} or outcome not in {'successful', 'incomplete', 'cancelled'}:
             raise ValidationError('Invalid mentorship action/outcome.')
+        if action == 'accept' and (type(discussion_thread_id) is not int or not 0 < discussion_thread_id < 2**63):
+            raise ValidationError('Accept a mentorship in a staff-visible discussion thread.')
         row = await self.db.fetch_one(
             'SELECT mentor_id,mentee_id FROM mentorships WHERE id=$1 AND guild_id=$2', mentorship_id, guild_id
         )
@@ -193,11 +204,12 @@ class MentorshipService:
                 if actor_id != current['mentor_id'] or current['status'] != 'pending':
                     raise ValidationError('Only the mentor can accept a pending request.')
                 row = await conn.fetchrow(
-                    "UPDATE mentorships SET status='active',started_at=NOW(),updated_at=NOW(),updated_at_utc=NOW() "
+                    "UPDATE mentorships SET status='active',started_at=NOW(),updated_at=NOW(),updated_at_utc=NOW(),discussion_thread_id=$4 "
                     "WHERE id=$1 AND guild_id=$2 AND mentor_id=$3 AND status='pending' RETURNING *",
                     mentorship_id,
                     guild_id,
                     actor_id,
+                    discussion_thread_id,
                 )
                 if row is None:
                     raise ValidationError('Request changed; retry.')

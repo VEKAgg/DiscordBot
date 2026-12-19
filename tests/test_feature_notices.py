@@ -158,7 +158,7 @@ def _guild_for_button(*, manage_guild, member_found=True, owner_id=1):
 
 async def test_foreign_custom_id_is_not_ours():
     interaction, _member = _guild_for_button(manage_guild=True)
-    interaction.data = {'custom_id': 'mpc:yes:1'}
+    interaction.data = {'custom_id': 'mpc-own:yes:1'}
     assert await feature_notices.handle_off_button(interaction) is False
     interaction.response.send_message.assert_not_awaited()
 

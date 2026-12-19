@@ -146,7 +146,7 @@ async def test_forum_manual_consent_recovers_without_bypassing_checks(submission
         channel.permissions_for.return_value = nextcord.Permissions(view_channel=True)
     elif case == 'locked':
         channel.locked = True
-    await unwrap(Marketplace.mp_submit.callback)(cog, mock_interaction, None, False)
+    await unwrap(Marketplace.mp_submit.callback)(cog, mock_interaction, True, None, False)
     reply = mock_interaction.response.send_message.call_args.kwargs
     assert reply['ephemeral']
     if case != 'allowed':

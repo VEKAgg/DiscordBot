@@ -95,7 +95,7 @@ def test_tick_picks_up_members_already_in_voice_without_join_events():
         m.voice = SimpleNamespace(channel=ch, self_deaf=False, deaf=False)
     cog = _cog([_guild([ch], members=[a, b])])
 
-    awards, _ = cog.collect_tick(1)
+    awards = cog.collect_tick(1)
 
     assert sorted(x.user_id for x in awards['voice']) == [1, 2]
     assert all(x.quantity == 1 and x.xp_base == 1 for x in awards['voice'])
@@ -110,7 +110,7 @@ def test_long_voice_session_records_real_minutes_but_caps_xp():
 
     minutes = xp = 0
     for _ in range(180):  # a 3-hour call, one tick per minute
-        awards, _ = cog.collect_tick(1)
+        awards = cog.collect_tick(1)
         award = next(x for x in awards['voice'] if x.user_id == 1)
         minutes += award.quantity
         xp += award.xp_base
@@ -130,7 +130,7 @@ def test_xp_cap_resets_after_leaving():
     ch.members = []  # everyone left
     cog.collect_tick(1)
     ch.members = [a, b]
-    awards, _ = cog.collect_tick(1)
+    awards = cog.collect_tick(1)
     assert next(x for x in awards['voice'] if x.user_id == 1).xp_base == 1
 
 
@@ -153,17 +153,19 @@ def test_presence_needs_server_opt_in_and_respects_member_opt_out():
     cog = _cog([_guild(members=[opted, other])])
     cog._consent = {2: (False, None)}  # member 2 opted out; member 1 never chose (allowed)
 
-    off_awards, off_details = cog.collect_tick(2)  # server hasn't enabled tracking
-    assert not off_awards['gaming'] and not off_details
+    off_awards = cog.collect_tick(2)  # server hasn't enabled tracking
+    assert not off_awards['gaming']
 
-    awards, details = cog.collect_tick(2, tracking_guilds={GUILD_ID})
+    awards = cog.collect_tick(2, tracking_guilds={GUILD_ID})
 
     assert [x.user_id for x in awards['gaming']] == [1]
     assert [x.user_id for x in awards['coding']] == [1]
     assert awards['gaming'][0].quantity == 2  # counted once, not twice
-    assert {d[1] for d in details} == {'game', 'coding'}  # no listening/Spotify
-    assert ('Valorant' in {d[2] for d in details}) and all(d[0] == 1 for d in details)
-    assert all(d[5] == GUILD_ID for d in details)  # credited to the enabled server
+    assert all(
+        a.xp_base == 0 and not a.touch_streak and a.guild_id == GUILD_ID
+        for metric in ('gaming', 'coding', 'streaming')
+        for a in awards[metric]
+    )
 
 
 def test_coding_app_is_not_counted_as_gaming():

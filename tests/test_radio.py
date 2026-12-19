@@ -1,6 +1,6 @@
 """Radio voice connection uses nextcord's API, not discord.py's."""
 
-from unittest.mock import MagicMock, create_autospec
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import nextcord
 
@@ -17,7 +17,7 @@ async def test_join_connects_with_nextcord_signature_and_self_deafens(mock_bot, 
 
     cog = RadioManager(mock_bot)
     cog._target_channel_id = 1
-    cog._source = {'name': 'ep', 'url': 'https://x/ep.mp3', 'emoji': ''}
+    cog._source = {'name': 'ep', 'audio': b'episode', 'emoji': ''}
     play_stream = MagicMock()
     monkeypatch.setattr(cog, '_play_stream', play_stream)
     mock_bot.notifier = None
@@ -58,45 +58,52 @@ async def test_play_url_rejects_non_public_urls(mock_bot):
 
 
 async def test_play_url_plays_and_escapes_title(mock_bot, monkeypatch):
-    async def fake_resolve(url):
-        return url
-
-    # Patch the globals the class actually uses (test_cog_loading may have reloaded the module).
-    monkeypatch.setitem(RadioManager._play_url.__globals__, 'resolve_public_media_url', fake_resolve)
+    url = 'https://cdn.example.com/talk.mp3'
+    globals_ = RadioManager._play_url.__globals__
+    monkeypatch.setitem(globals_, 'APPROVED_URLS', frozenset({url}))
+    fetch = AsyncMock(return_value=(200, b'mp3'))
+    monkeypatch.setitem(globals_, 'fetch_public_url', fetch)
     cog = RadioManager(mock_bot)
     cog._target_channel_id = 1
-    started = []
+    start = AsyncMock(return_value=True)
+    monkeypatch.setattr(cog, '_start', start)
 
-    async def fake_start(source):
-        started.append(source)
-        return True
-
-    monkeypatch.setattr(cog, '_start', fake_start)
-
-    ok, _ = await cog._play_url('https://cdn.example.com/talk.mp3', 'My *Talk*')
+    ok, _ = await cog._play_url(url, 'My *Talk*')
 
     assert ok is True
-    assert started[0]['url'] == 'https://cdn.example.com/talk.mp3'
-    assert started[0]['name'] == 'My \\*Talk\\*'  # markdown escaped
+    assert start.await_args.args[0]['audio'] == b'mp3'
+    assert start.await_args.args[0]['name'] == r'My \*Talk\*'
+    assert fetch.await_args.kwargs['follow_redirects'] is False
 
 
-async def test_play_url_needs_a_radio_channel(mock_bot, monkeypatch):
-    async def fake_resolve(url):
-        return url
-
-    monkeypatch.setitem(RadioManager._play_url.__globals__, 'resolve_public_media_url', fake_resolve)
+async def test_allowlist_is_exact_and_empty_by_default(mock_bot, monkeypatch):
     cog = RadioManager(mock_bot)
-    cog._target_channel_id = None
+    globals_ = RadioManager._play_url.__globals__
+    fetch = AsyncMock()
+    monkeypatch.setitem(globals_, 'fetch_public_url', fetch)
+    monkeypatch.setitem(globals_, 'APPROVED_URLS', frozenset())
+    url = 'https://cdn.example.com/talk.mp3'
+    assert not (await cog._play_url(url))[0]
+    monkeypatch.setitem(globals_, 'APPROVED_URLS', frozenset({url}))
+    assert not (await cog._play_url(url + '?unapproved=yes'))[0]
+    assert not (await cog._play_url('https://cdn.example.com/music.mp3'))[0]
+    assert not (await cog._play_podcast('https://example.com/feed.xml'))[0]
+    fetch.assert_not_awaited()
 
-    async def no_channel():
-        return None
 
-    monkeypatch.setattr(cog, '_get_target_channel_id', no_channel)
-
-    ok, message = await cog._play_url('https://cdn.example.com/talk.mp3')
-
-    assert ok is False
-    assert 'channel' in message
+async def test_approved_feed_cannot_play_unapproved_enclosures(mock_bot, monkeypatch):
+    cog = RadioManager(mock_bot)
+    url = 'https://example.com/feed.xml'
+    globals_ = RadioManager._play_url.__globals__
+    monkeypatch.setitem(globals_, 'APPROVED_URLS', frozenset({url}))
+    fetch = AsyncMock(return_value=(200, PODCAST_FEED))
+    monkeypatch.setitem(globals_, 'fetch_public_url', fetch)
+    start = AsyncMock()
+    monkeypatch.setattr(cog, '_start', start)
+    assert not (await cog._play_podcast(url))[0]
+    fetch.assert_awaited_once()
+    assert fetch.await_args.kwargs['follow_redirects'] is False
+    start.assert_not_awaited()
 
 
 def _connected_cog(mock_bot, monkeypatch):
@@ -104,7 +111,7 @@ def _connected_cog(mock_bot, monkeypatch):
     voice = MagicMock()
     voice.is_connected.return_value = True
     cog._voice_client = voice
-    cog._source = {'name': 'ep', 'url': 'https://x/ep.mp3', 'emoji': ''}
+    cog._source = {'name': 'ep', 'audio': b'episode', 'emoji': ''}
     scheduled: list[str] = []
 
     def fake_run_coroutine_threadsafe(coro, _loop):

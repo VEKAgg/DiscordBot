@@ -209,7 +209,7 @@ async def test_concurrent_mentor_completion_awards_xp_once(migrated_db):
     service = MentorshipService(database=migrated_db)
     await service.register_mentor(77, '90001', 'Python', 'Mentor')
     row = await service.create_mentorship_request(77, '90001', '90002', 'programming')
-    await service.transition(77, row['id'], '90001', 'accept')
+    await service.transition(77, row['id'], '90001', 'accept', discussion_thread_id=row['id'])
     results = await asyncio.gather(
         *(service.transition(77, row['id'], '90001', 'end') for _ in range(8)),
         return_exceptions=True,
@@ -1100,10 +1100,13 @@ async def test_mentorship_actor_guild_and_state_qualification(migrated_db):
     service, guild, mentor, mentee, row = await _mentorship_pg_pair(migrated_db, 2)
     for other_guild, actor in [(guild + 1000, mentor), (guild, '999999999')]:
         with pytest.raises(ValidationError):
-            await service.transition(other_guild, row['id'], actor, 'accept')
+            await service.transition(other_guild, row['id'], actor, 'accept', discussion_thread_id=row['id'])
     with pytest.raises(ValidationError):
-        await service.transition(guild, row['id'], mentee, 'accept')
-    await service.transition(guild, row['id'], mentor, 'accept')
+        await service.transition(guild, row['id'], mentee, 'accept', discussion_thread_id=row['id'])
+    with pytest.raises(ValidationError, match='staff-visible'):
+        await service.transition(guild, row['id'], mentor, 'accept')
+    accepted = await service.transition(guild, row['id'], mentor, 'accept', discussion_thread_id=row['id'])
+    assert accepted['discussion_thread_id'] == row['id']
     with pytest.raises(ValidationError):
         await service.transition(guild, row['id'], mentee, 'end', 'successful')
     result = await service.transition(guild, row['id'], mentee, 'end', 'cancelled')
@@ -1122,7 +1125,7 @@ async def test_mentorship_completion_cancel_race_has_single_audited_winner(migra
     from src.utils.safety import ValidationError
 
     service, guild, mentor, mentee, row = await _mentorship_pg_pair(migrated_db, 3)
-    await service.transition(guild, row['id'], mentor, 'accept')
+    await service.transition(guild, row['id'], mentor, 'accept', discussion_thread_id=row['id'])
     results = await asyncio.gather(
         service.transition(guild, row['id'], mentor, 'end', 'successful'),
         service.transition(guild, row['id'], mentee, 'end', 'cancelled'),
@@ -1155,7 +1158,7 @@ async def test_mentorship_award_and_audit_error_roll_back_every_write(migrated_d
 
     seed = 4 if fail_at == 'award' else 5
     service, guild, mentor, mentee, row = await _mentorship_pg_pair(migrated_db, seed)
-    await service.transition(guild, row['id'], mentor, 'accept')
+    await service.transition(guild, row['id'], mentor, 'accept', discussion_thread_id=row['id'])
 
     class FailingConnection:
         def __init__(self, conn):
@@ -1219,7 +1222,7 @@ async def test_mentorship_unbound_legacy_history_and_no_retrospective_credit(mig
 @pytest.mark.asyncio(loop_scope='module')
 async def test_mentorship_reminders_default_off_lease_revision_and_backoff(migrated_db):
     service, guild, mentor, mentee, row = await _mentorship_pg_pair(migrated_db, 7)
-    await service.transition(guild, row['id'], mentor, 'accept')
+    await service.transition(guild, row['id'], mentor, 'accept', discussion_thread_id=row['id'])
     await migrated_db.execute("UPDATE mentorships SET started_at=NOW()-INTERVAL '8 days' WHERE id=$1", row['id'])
     assert not await service.due_reminders()
     await service.set_reminders(guild, mentee, True)
@@ -1253,7 +1256,7 @@ async def test_mentorship_user_lock_order_matches_tick_with_reversed_internal_id
     # Create high snowflake first: internal-ID order is the reverse of the shared text-discord-ID lock order.
     await service.register_mentor(7088, '939200', 'Python', 'Mentor')
     row = await service.create_mentorship_request(7088, '939200', '939100', 'programming')
-    await service.transition(7088, row['id'], '939200', 'accept')
+    await service.transition(7088, row['id'], '939200', 'accept', discussion_thread_id=row['id'])
     async with asyncio.TaskGroup() as group:
         async with migrated_db.transaction() as tick:
             await tick.fetchrow('SELECT id FROM users WHERE discord_id=$1 FOR UPDATE', '939100')

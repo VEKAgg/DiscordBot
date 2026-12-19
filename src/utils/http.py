@@ -99,6 +99,7 @@ async def fetch_public_url(
     headers: dict[str, str] | None = None,
     max_bytes: int = MAX_PUBLIC_RESPONSE_BYTES,
     timeout: aiohttp.ClientTimeout | None = None,
+    follow_redirects: bool = True,
 ) -> tuple[int, bytes]:
     """GET a user-supplied URL safely. Returns (status, body). Raises UnsafeURLError / aiohttp errors."""
     current = validate_public_url(url)
@@ -109,7 +110,7 @@ async def fetch_public_url(
         ) as response:
             if response.status in (301, 302, 303, 307, 308):
                 location = response.headers.get('Location')
-                if not location:
+                if not follow_redirects or not location:
                     return response.status, b''
                 current = validate_public_url(urljoin(current, location))
                 continue

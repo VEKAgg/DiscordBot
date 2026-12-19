@@ -25,6 +25,7 @@ class GuildSettings:
     radio_channel_id: int | None = None
     leaderboard_channel_id: int | None = None
     marketplace_channel_id: int | None = None
+    mentorship_channel_id: int | None = None
     leaderboard_message_id: int | None = None
     muted_role_id: int | None = None
     honeypot_channel_ids: list[int] = field(default_factory=list)
@@ -53,6 +54,7 @@ _OPTIONAL_ID_FIELDS = (
     'radio_channel_id',
     'leaderboard_channel_id',
     'marketplace_channel_id',
+    'mentorship_channel_id',
     'leaderboard_message_id',
     'muted_role_id',
 )

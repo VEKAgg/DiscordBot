@@ -75,7 +75,6 @@ _SEASON_CATEGORIES = {
 _PERIOD_LABELS = {'week': 'past 7 days', 'month': 'past 30 days', 'season': 'this season'}
 
 XP_SESSION_CAP_MINUTES = 60  # XP stops after this many continuous minutes of one kind (totals don't)
-PRESENCE_XP_PER_MINUTE = 1
 
 
 _period_start = activity_service.period_start
@@ -576,12 +575,9 @@ class RPGManager(commands.Cog):
         seen[key] = before + minutes
         return max(0, min(minutes, XP_SESSION_CAP_MINUTES - before))
 
-    def collect_tick(
-        self, minutes: int, tracking_guilds: set[int] | None = None
-    ) -> tuple[dict[str, list[Award]], list[activity_service.Detail]]:
+    def collect_tick(self, minutes: int, tracking_guilds: set[int] | None = None) -> dict[str, list[Award]]:
         """Build this tick's awards from the gateway cache (pure; no I/O)."""
         awards: dict[str, list[Award]] = {'voice': [], 'gaming': [], 'coding': [], 'streaming': []}
-        details: list[activity_service.Detail] = []
         seen: dict[tuple[int, str], int] = {}
 
         # Voice: a user can only be in one voice channel at a time.
@@ -621,30 +617,14 @@ class RPGManager(commands.Cog):
                 if not snapshot:
                     continue
                 credited.add(user_id)
-                self._collect_presence(member, snapshot, consent_at, minutes, seen, awards, details)
+                for kind in snapshot:
+                    awards[kind].append(
+                        Award(user_id=user_id, guild_id=guild.id, quantity=minutes, xp_base=0, consent_at=consent_at)
+                    )
 
-        # Sessions not seen this tick ended: their XP cap resets.
+        # Voice sessions not seen this tick ended: their XP cap resets.
         self._consecutive = seen
-        return awards, details
-
-    def _collect_presence(self, member, snapshot, consent_at, minutes, seen, awards, details) -> None:
-        user_id = member.id
-        for kind, names in snapshot.items():
-            xp_minutes = self._xp_minutes((user_id, kind), minutes, seen)
-            awards[kind].append(
-                Award(
-                    user_id=user_id,
-                    guild_id=member.guild.id,
-                    quantity=minutes,
-                    xp_base=xp_minutes * PRESENCE_XP_PER_MINUTE,
-                    role_multiplier=self._role_multiplier(member),
-                    consent_at=consent_at,
-                )
-            )
-            detail_type = {'gaming': 'game', 'coding': 'coding', 'streaming': 'streaming_game'}[kind]
-            for name in names:
-                if name != '(stream)':
-                    details.append((user_id, detail_type, name, minutes, consent_at, member.guild.id))
+        return awards
 
     @tasks.loop(minutes=1)
     async def activity_tick(self):
@@ -668,13 +648,11 @@ class RPGManager(commands.Cog):
                     tracking_guilds.add(guild.id)
             except Exception:
                 pass  # unreadable settings → treated as off
-        awards, details = self.collect_tick(minutes, tracking_guilds)
+        awards = self.collect_tick(minutes, tracking_guilds)
         awards = {metric: [a for a in rows if a.guild_id in enabled_guilds] for metric, rows in awards.items()}
-        details = [d for d in details if d[5] in enabled_guilds]
         try:
-            # One transaction: totals, rollups and named details stay consistent, and presence rows are
-            # written only where the server enabled tracking and the member hasn't opted out (locked row).
-            await activity_service.award_tick(awards, details)
+            # Totals and rollups share one transaction; no game or application names are stored.
+            await activity_service.award_tick(awards, [])
         except Exception:
             logger.warning('Activity tick: award failed', exc_info=True)
 
