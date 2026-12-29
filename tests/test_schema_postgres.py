@@ -1464,21 +1464,27 @@ async def test_dm_retention_and_export_on_postgres(migrated_db):
         member,
     )
     await migrated_db.execute(
-        """INSERT INTO dm_preferences (guild_id, user_id, left_at, stopped_at)
-           VALUES ($1, $2, NOW() - INTERVAL '91 days', NULL), ($1, $3, NULL, NULL),
-                  (0, $2, NOW() - INTERVAL '91 days', NOW()), ($1 + 10, $2, NOW() - INTERVAL '91 days', NOW())""",
+        """INSERT INTO dm_preferences (guild_id, user_id, stopped_at, changed_at)
+           VALUES (0, $2, NOW() - INTERVAL '3 years', NOW() - INTERVAL '3 years'),
+                  ($1 + 10, $2, NOW() - INTERVAL '3 years', NOW() - INTERVAL '3 years')""",
         guild,
         member,
-        member + 1,
+    )
+    await migrated_db.execute(
+        """INSERT INTO dm_departures (guild_id, user_id, left_at)
+           VALUES ($1, $2, NOW() - INTERVAL '91 days'), ($1 + 1, $2, NOW() - INTERVAL '89 days')""",
+        guild,
+        member,
     )
     before = await export_member_data(member, database=migrated_db)
-    assert len(before['dm_preferences']) == 3
+    assert len(before['dm_preferences']) == 2 and len(before['dm_departures']) == 2
     assert len(before['dm_dispatch_log']) == 2
     for label, sql, days in RETENTION_RULES:
         if label.startswith('dm_'):
             await migrated_db.execute(sql, days)
     after = await export_member_data(member, database=migrated_db)
-    assert {r['guild_id'] for r in after['dm_preferences']} == {0, guild + 10}
+    assert {r['guild_id'] for r in after['dm_preferences']} == {0, guild + 10}  # a stop never expires
+    assert {r['guild_id'] for r in after['dm_departures']} == {guild + 1}
     assert len(after['dm_dispatch_log']) == 1
     assert {r['status'] for r in after['dm_campaigns']} == {'completed', 'cancelled', 'running'}
     assert {r['campaign_id'] for r in after['dm_campaign_recipients']} == {campaigns['completed'], campaigns['running']}

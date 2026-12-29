@@ -99,6 +99,7 @@ MODULES = (
         'Announcements by DM to members, a role, quiet members or people who left. Members can stop at any time.',
         'community',
         ('dmannounce',),
+        permissions=('VIEW_AUDIT_LOG',),  # tells leaving from being kicked
     ),
     Module(
         'export', 'Export', 'Export server messages.', 'utility', ('exportchat',), permissions=('READ_MESSAGE_HISTORY',)
@@ -125,6 +126,7 @@ COG_MODULES = {
 PERMISSION_BITS = {
     'KICK_MEMBERS': 1 << 1,
     'BAN_MEMBERS': 1 << 2,
+    'VIEW_AUDIT_LOG': 1 << 7,
     'VIEW_CHANNEL': 1 << 10,
     'SEND_MESSAGES': 1 << 11,
     'MANAGE_MESSAGES': 1 << 13,

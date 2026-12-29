@@ -293,7 +293,7 @@ async def test_dm_export_is_member_scoped():
     database.fetch.return_value = [('{"id":7}',)]
     exported = await privacy_service.export_member_data(123, database=database)
     queries = dict(privacy_service._EXPORT_QUERIES)
-    for table in ('dm_campaigns', 'dm_preferences', 'dm_campaign_recipients', 'dm_dispatch_log'):
+    for table in ('dm_campaigns', 'dm_preferences', 'dm_departures', 'dm_campaign_recipients', 'dm_dispatch_log'):
         assert exported[table] == [{'id': 7}]
         key = 'created_by' if table == 'dm_campaigns' else 'user_id'
         assert f'FROM {table} t WHERE t.{key} = $1::text::bigint' in queries[table]
@@ -308,8 +308,9 @@ def test_dm_retention_and_departure_scope():
         assert "status IN ('completed', 'cancelled', 'failed')" in sql
     assert 'r.campaign_id = c.id' in rules['dm_campaign_recipients'][0]
     assert rules['dm_dispatch_log'][1] == 2 and 'attempted_at <' in rules['dm_dispatch_log'][0]
-    sql, days = rules['dm_preferences']
-    assert days == 90 and 'stopped_at IS NULL AND left_at <' in sql
+    sql, days = rules['dm_departures']
+    assert days == 90 and 'dm_departures WHERE left_at <' in sql
+    assert 'dm_preferences' not in rules  # stops are never aged out
     assert [s for s in maintenance.GUILD_PURGE_STATEMENTS if 'dm_preferences' in s] == [
         'DELETE FROM dm_preferences WHERE guild_id = $1 AND stopped_at IS NULL'
     ]
