@@ -83,7 +83,6 @@ async def test_manager_reads_scoped_paginated_and_no_write(api):
     api.identify.return_value = identity(MANAGE_GUILD)
     summary = {
         'stopped': 12,
-        'after_leaving': 2,
         'former': 1,
         'member_count': None,
         'hold': None,

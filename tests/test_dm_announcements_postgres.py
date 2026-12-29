@@ -142,18 +142,42 @@ async def test_confirm_needs_the_author_and_the_exact_count(pg):
     assert await refusal(confirm(ADMIN, 2)) == 'bad_status'
 
 
-async def test_people_who_left_need_their_own_permission_and_get_one_message(pg):
-    async with pg.transaction() as conn:
-        await service.allow_after_leaving(conn, 71, GUILD)
-        await service.allow_after_leaving(conn, 72, GUILD)
-        await service.allow_after_leaving(conn, 73, GUILD)
-    for user in (70, 71, 72):  # 70 never allowed it, 73 is still a member
+async def test_people_who_left_get_one_message_unless_they_stopped_or_were_removed(pg):
+    await stop(pg, 71)
+    await stop(pg, 72, service.EVERYWHERE)
+    for user in (70, 71, 72, 73, 74):
         await service.member_left(GUILD, user)
-    await service.member_banned(GUILD, 72)
-    assert await service.former_candidates(GUILD) == [71]
-    campaign = await running(pg, [71], 'former')
-    assert await service.claim_recipient(campaign['id'], 71)
+    await service.member_removed(GUILD, 73)  # kicked or banned
+    await service.member_joined(GUILD, 74)  # already back
+    assert await service.former_candidates(GUILD) == [70]
+    assert not await pg.fetchval('SELECT 1 FROM dm_preferences WHERE user_id = 72 AND guild_id = $1', GUILD)
+    campaign = await running(pg, [70], 'former')
+    assert await service.claim_recipient(campaign['id'], 70)
     assert await service.former_candidates(GUILD) == []  # used up, even if the send then fails
+
+
+async def test_kicks_and_bans_are_not_remembered_whichever_event_comes_first(pg, monkeypatch):
+    enabled = AsyncMock(return_value=True)
+    monkeypatch.setattr(cog_module.guild_modules_service, 'enabled', enabled)
+    monkeypatch.setattr(cog_module.runtime_state, 'db_available', True)
+    cog = cog_module.DMAnnouncements(MagicMock())
+    guild = MagicMock(id=GUILD)
+
+    def member(user_id, bot=False, pending=False):
+        return MagicMock(id=user_id, guild=guild, bot=bot, pending=pending)
+
+    kick = MagicMock(action=nextcord.AuditLogAction.kick, target=MagicMock(id=181), guild=guild)
+    await cog.on_member_remove(member(181))
+    await cog.on_guild_audit_log_entry_create(kick)
+    await cog.on_member_ban(guild, MagicMock(id=182))
+    await cog.on_member_remove(member(182))
+    await cog.on_member_remove(member(183, bot=True))
+    await cog.on_member_remove(member(184, pending=True))
+    await cog.on_member_remove(member(185))
+    enabled.return_value = False  # feature off: nobody is remembered
+    await cog.on_member_remove(member(186))
+    assert await service.former_candidates(GUILD) == [185]
+    assert await pg.fetchval('SELECT COUNT(*) FROM dm_preferences WHERE user_id IN (182, 183, 184, 186)') == 0
 
 
 async def test_failures_and_stops_pause_the_campaign(pg):
@@ -259,14 +283,12 @@ async def test_stop_racing_a_claim_is_never_lost(pg):
             await service.finish_recipient(claim, 'sent')
 
 
-async def test_unsent_claim_goes_back_but_never_restores_after_leaving_permission(pg):
+async def test_unsent_claim_goes_back_but_never_allows_a_second_message_after_leaving(pg):
     campaign = await running(pg, [121])
     await service.return_claim(await claimed(campaign['id'], 121))
     assert await pg.fetchval('SELECT COUNT(*) FROM dm_dispatch_log') == 0
     assert await service.claim_recipient(campaign['id'], 121)
 
-    async with pg.transaction() as conn:
-        await service.allow_after_leaving(conn, 122, GUILD + 1)
     await service.member_left(GUILD + 1, 122)
     former = await running(pg, [122], 'former', guild=GUILD + 1)
     claim = await claimed(former['id'], 122)

@@ -3,9 +3,9 @@
 Shared by the bot and the dashboard API, so nothing here imports Discord. Functions that change state take
 ``conn``: the caller owns the transaction and adds its audit row and NOTIFY to it.
 
-Current members are included by default and can stop (owner decision 2026-12-29). A stop is permanent until
-the member subscribes again. People who left are included only if they chose that themselves while they were
-members. The limits below protect the bot's standing with Discord. They are product limits, not a Discord
+Members are included by default, and so is one message after they leave (owner decisions 2026-12-29). They can
+stop at any time, and a stop is permanent until the member subscribes again. People who were kicked or banned are
+never invited back. The limits below protect the bot's standing with Discord. They are product limits, not a Discord
 allowance, and nothing here may work around Discord's own protections.
 """
 
@@ -132,18 +132,6 @@ async def set_stopped(conn, user_id: int, guild_id: int, stopped: bool) -> None:
         )
 
 
-async def allow_after_leaving(conn, user_id: int, guild_id: int) -> None:
-    """The member's own choice to get one message after leaving. It also subscribes them; a stop takes it back."""
-    await _lock_member(conn, user_id)
-    await conn.execute(
-        """INSERT INTO dm_preferences (guild_id, user_id, include_after_leaving) VALUES ($1, $2, TRUE)
-           ON CONFLICT (guild_id, user_id) DO UPDATE
-           SET include_after_leaving = TRUE, stopped_at = NULL, left_at = NULL, changed_at = clock_timestamp()""",
-        guild_id,
-        user_id,
-    )
-
-
 async def record_stop_after(conn, campaign_id: int, user_id: int) -> None:
     """Count a Stop pressed on a delivered announcement, and pause the campaign if many people stop."""
     first = await conn.fetchval(
@@ -170,12 +158,20 @@ async def _pause_if_many_stops(conn, campaign_id: int) -> None:
 
 
 async def member_left(guild_id: int, user_id: int) -> None:
-    await db.execute(
-        """UPDATE dm_preferences SET left_at = clock_timestamp()
-           WHERE guild_id = $1 AND user_id = $2 AND include_after_leaving""",
-        guild_id,
-        user_id,
-    )
+    """Remember someone who left, so they can get one message. People who stopped are not remembered."""
+    async with db.transaction() as conn:
+        await _lock_member(conn, user_id)
+        await conn.execute(
+            """INSERT INTO dm_preferences (guild_id, user_id, include_after_leaving, left_at)
+               SELECT $1, $2, TRUE, clock_timestamp()
+               WHERE EXISTS (SELECT 1 FROM dm_preferences WHERE guild_id = $1 AND user_id = $2)
+                  OR NOT EXISTS (SELECT 1 FROM dm_preferences
+                                 WHERE guild_id = 0 AND user_id = $2 AND stopped_at IS NOT NULL)
+               ON CONFLICT (guild_id, user_id) DO UPDATE
+               SET include_after_leaving = dm_preferences.stopped_at IS NULL, left_at = clock_timestamp()""",
+            guild_id,
+            user_id,
+        )
 
 
 async def member_joined(guild_id: int, user_id: int) -> None:
@@ -187,7 +183,8 @@ async def member_joined(guild_id: int, user_id: int) -> None:
     )
 
 
-async def member_banned(guild_id: int, user_id: int) -> None:
+async def member_removed(guild_id: int, user_id: int) -> None:
+    """Kicked or banned: do not invite them back."""
     await db.execute(
         """UPDATE dm_preferences SET include_after_leaving = FALSE, left_at = NULL
            WHERE guild_id = $1 AND user_id = $2""",
@@ -412,7 +409,6 @@ async def list_campaigns(guild_id: int, *, before_id: int | None = None, limit: 
 async def summary(guild_id: int) -> dict[str, Any]:
     counts = await db.fetch_one(
         """SELECT COUNT(*) FILTER (WHERE stopped_at IS NOT NULL) AS stopped,
-                  COUNT(*) FILTER (WHERE include_after_leaving) AS after_leaving,
                   COUNT(*) FILTER (WHERE include_after_leaving AND left_at > NOW() - $2::interval) AS former
            FROM dm_preferences WHERE guild_id = $1""",
         guild_id,
@@ -426,7 +422,6 @@ async def summary(guild_id: int) -> dict[str, Any]:
     return {
         'member_count': members,
         'stopped': counts['stopped'] if counts else 0,
-        'after_leaving': counts['after_leaving'] if counts else 0,
         'former': counts['former'] if counts else 0,
         'next_allowed_at': _iso(next_any),
         'next_former_allowed_at': _iso(next_former),
@@ -809,7 +804,7 @@ async def finish_recipient(claim: Claim, status: str, reason: str | None = None,
 async def return_claim(claim: Claim) -> None:
     """Put a claimed recipient back when it is certain that nothing was sent.
 
-    People who left are skipped instead: the claim used their one-time permission, and only they can give it again.
+    People who left are skipped instead: the claim used up the one message they can get after leaving.
     """
     former = claim.campaign['audience'] == 'former'
     async with db.transaction() as conn:
