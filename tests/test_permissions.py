@@ -30,6 +30,7 @@ PRIVILEGED_SLASH_COMMANDS = {
     'dmannounce panel',
     'dmannounce status',
     'dmannounce history',
+    'dmannounce left',
     'dmannounce pause',
     'dmannounce resume',
     'dmannounce cancel',

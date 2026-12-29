@@ -38,6 +38,7 @@ GUILD_COOLDOWN = timedelta(hours=24)
 FORMER_COOLDOWN = timedelta(days=30)
 FORMER_WINDOW = timedelta(days=90)  # how long after leaving someone may still be contacted, once
 MEMBER_COOLDOWN = timedelta(hours=24)  # one campaign DM per person, whichever server it is from
+LEFT_LIST_PER_DAY = 10  # people an administrator may be shown per server and rolling 24 h, to write to personally
 CLOSED_DM_MEMORY = timedelta(days=30)
 CAMPAIGN_LIFETIME = timedelta(days=30)
 MAX_CONSECUTIVE_FAILURES = 5
@@ -497,6 +498,52 @@ async def former_candidates(guild_id: int) -> list[int]:
         FORMER_WINDOW,
     )
     return [r['user_id'] for r in rows]
+
+
+async def take_left_list(conn, guild_id: int, actor_id: int, reachable_by_bot: list[int]) -> list[Any]:
+    """Give an administrator a few people who left, to write to personally.
+
+    Being listed uses up the one message after leaving, so nobody hears from both the bot and a person. The audit
+    row records who asked and how many were shown, and is what the daily limit counts.
+    """
+    await conn.execute('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', f'dm_left_list:{guild_id}')
+    shown = await conn.fetchval(
+        """SELECT COALESCE(SUM((details->>'count')::int), 0) FROM audit_logs
+           WHERE guild_id = $1 AND action = 'dm_left_list_shown' AND created_at > NOW() - INTERVAL '24 hours'""",
+        str(guild_id),
+    )
+    if shown >= LEFT_LIST_PER_DAY:
+        raise CampaignError('limit', f'You can see {LEFT_LIST_PER_DAY} people a day. Try again tomorrow.')
+    candidates = await conn.fetch(
+        """SELECT user_id FROM dm_preferences
+           WHERE guild_id = $1 AND include_after_leaving AND stopped_at IS NULL AND left_at > NOW() - $2::interval
+             AND user_id <> ALL($3::bigint[])
+           ORDER BY left_at DESC LIMIT $4""",
+        guild_id,
+        FORMER_WINDOW,
+        reachable_by_bot,
+        LEFT_LIST_PER_DAY - shown,
+    )
+    user_ids = sorted(r['user_id'] for r in candidates)
+    for user_id in user_ids:  # the same lock as a Stop and a claim, so neither can cross this list
+        await _lock_member(conn, user_id)
+    rows = await conn.fetch(
+        """UPDATE dm_preferences SET include_after_leaving = FALSE, changed_at = clock_timestamp()
+           WHERE guild_id = $1 AND user_id = ANY($2::bigint[]) AND include_after_leaving AND stopped_at IS NULL
+             AND left_at IS NOT NULL
+           RETURNING user_id, left_at""",
+        guild_id,
+        user_ids,
+    )
+    if rows:
+        await conn.execute(
+            """INSERT INTO audit_logs (user_id, action, details, guild_id, severity)
+               VALUES ($1, 'dm_left_list_shown', jsonb_build_object('source', 'discord', 'count', $2::int), $3, 'warning')""",
+            str(actor_id),
+            len(rows),
+            str(guild_id),
+        )
+    return sorted(rows, key=lambda r: r['left_at'], reverse=True)
 
 
 async def recently_active(guild_id: int, days: int, candidates: list[int]) -> set[int]:

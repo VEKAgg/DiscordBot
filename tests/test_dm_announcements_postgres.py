@@ -454,3 +454,41 @@ async def test_confirming_from_discord_and_the_dashboard_at_once_does_not_deadlo
 
         results = await asyncio.wait_for(asyncio.gather(confirm(True), confirm(False), return_exceptions=True), 10)
         assert sorted(type(r).__name__ for r in results) == ['CampaignError', 'Record']  # one wins, one is told
+
+
+async def test_left_list_is_private_small_and_shows_each_person_once(pg, monkeypatch, mock_interaction):
+    await pg.execute("DELETE FROM audit_logs WHERE action = 'dm_left_list_shown'")
+    for user in range(200, 215):
+        await service.member_left(GUILD, user)
+    await stop(pg, 200)
+    await service.member_removed(GUILD, 201)
+    guild = MagicMock(id=GUILD, unavailable=False, chunked=True)
+    other = MagicMock(id=GUILD + 1)
+    guild.get_member.return_value = None
+    other.get_member = lambda uid: MagicMock() if uid == 202 else None  # the bot can message this one itself
+    bot = MagicMock(guilds=[guild, other], fetch_user=AsyncMock(return_value='some_name'))
+    bot.get_guild.return_value = guild
+    cog = cog_module.DMAnnouncements(bot)
+    mock_interaction.guild = guild
+    mock_interaction.user = SimpleNamespace(id=ADMIN)
+    replies: list = []
+
+    async def reply(_target, *_args, **kwargs):
+        replies.append(kwargs)
+
+    monkeypatch.setattr(cog_module, 'safe_send', reply)
+    await cog._left_list(mock_interaction)
+    text = replies[0]['embed'].description
+    shown = {user for user in range(200, 215) if f'`{user}`' in text}
+    assert replies[0]['ephemeral'] is True
+    assert len(shown) == service.LEFT_LIST_PER_DAY and not shown & {200, 201, 202}
+    assert not shown & set(await service.former_candidates(GUILD))  # the bot will not message them as well
+
+    await cog._left_list(mock_interaction)
+    assert 'Try again tomorrow' in replies[1]['embed'].description
+    await pg.execute(
+        "UPDATE audit_logs SET created_at = NOW() - INTERVAL '25 hours' WHERE action = 'dm_left_list_shown'"
+    )
+    await cog._left_list(mock_interaction)
+    rest = {user for user in range(200, 215) if f'`{user}`' in replies[2]['embed'].description}
+    assert rest and not rest & shown

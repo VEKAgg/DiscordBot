@@ -647,12 +647,53 @@ class DMAnnouncements(commands.Cog):
         embed = await info_embed('Recent DM announcements', text[:4000], contributor_source=__name__)
         await safe_send(source, embed=embed, ephemeral=True)
 
+    async def _left_list(self, interaction: nextcord.Interaction) -> None:
+        """A short private list of people the bot itself cannot message."""
+        guild = interaction.guild
+        if guild is None or interaction.user is None:
+            return
+        if not await self._members_loaded(guild):
+            await self._refuse(interaction, 'The member list is still loading. Try again in a few minutes.')
+            return
+        candidates = await service.former_candidates(guild.id)
+        reachable = [user_id for user_id in candidates if self._shares_server(user_id)]
+        try:
+            async with db.transaction() as conn:
+                rows = await service.take_left_list(conn, guild.id, interaction.user.id, reachable)
+        except CampaignError as exc:
+            await self._refuse(interaction, exc.message)
+            return
+        if not rows:
+            text = 'Nobody new to show. People who stopped, were kicked or banned, or were shown before are left out.'
+            if reachable:
+                text += f' The bot can message {len(reachable)} people itself with `/dmannounce former`.'
+            await self._refuse(interaction, text)
+            return
+        lines = []
+        for row in rows:
+            try:
+                name = nextcord.utils.escape_markdown(str(await self.bot.fetch_user(row['user_id'])))
+            except nextcord.HTTPException:
+                name = 'Unknown user'
+            left = int(row['left_at'].timestamp())
+            lines.append(f'[{name}](https://discord.com/users/{row["user_id"]}) `{row["user_id"]}` left <t:{left}:R>')
+        embed = await info_embed(
+            'People who left',
+            '\n'.join(lines)
+            + '\n\nWrite to them yourself, one at a time, and mention something you remember about them. Sending the '
+            'same message to many people is spam to Discord and can cost you your account, and so can any script. '
+            'If someone does not answer, leave it there.\nEach person is shown only once.',
+            contributor_source=__name__,
+        )
+        await safe_send(interaction, embed=embed, ephemeral=True)
+
     async def _panel(self, source: commands.Context | nextcord.Interaction, channel: Any) -> None:
         embed = await info_embed(
             f'Announcements from {source.guild.name}',
             'This server can send members its announcements by DM. You are included unless you stop.\n\n'
             'An announcement can go to everyone, to one role, or to members who have been quiet for a while. If you '
-            f'leave, you can get one message within {service.FORMER_WINDOW.days} days, unless you stopped.',
+            f'leave, you can get one message within {service.FORMER_WINDOW.days} days, from the bot or an administrator, '
+            'unless you stopped.',
             contributor_source=__name__,
         )
         outcome = await outbound.send(
@@ -751,6 +792,14 @@ class DMAnnouncements(commands.Cog):
     @safe_slash_command(requires_db=True)
     async def announce_history(self, interaction: nextcord.Interaction) -> None:
         await self._history(interaction)
+
+    # No prefix version: the answer names people, and only a slash command can answer privately.
+    @announce.subcommand(name='left', description='Privately show a few people who left, to write to them yourself')
+    @guild_administrator_only()
+    @safe_slash_command(requires_db=True)
+    async def announce_left(self, interaction: nextcord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        await self._left_list(interaction)
 
     @announce.subcommand(name='pause', description='Pause the announcement in progress')
     @guild_administrator_only()
