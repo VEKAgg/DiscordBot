@@ -16,7 +16,8 @@ logger = logging.getLogger('VEKA.notices')
 
 DM_ANNOUNCEMENTS_TEXT = (
     'Administrators can send an announcement to members by DM. Nothing is sent on its own. Members are included '
-    'unless they stop, with the button in each message or /dms stop.'
+    'unless they stop, with the button in each message or /dms stop. VEKA also remembers who left for 90 days, so '
+    'they can get one message.'
 )
 
 

@@ -97,7 +97,7 @@ def announcement_embed(guild: nextcord.Guild, campaign: Any, *, in_channel: bool
         embed.add_field(name='Link', value=campaign['link_url'], inline=False)
     if not in_channel:
         why = (
-            f'You left {guild.name} and had allowed one message after leaving.'
+            f'You were a member of {guild.name}. This is the only message you get after leaving.'
             if campaign['audience'] == 'former'
             else f'You get this because you are a member of {guild.name}.'
         )
@@ -120,7 +120,6 @@ def panel_view(guild_id: int) -> nextcord.ui.View:
         0,
         ('start', 'Get announcements', nextcord.ButtonStyle.success),
         ('stop', 'Stop announcements', nextcord.ButtonStyle.secondary),
-        ('after', 'Also message me if I leave', nextcord.ButtonStyle.secondary),
     )
 
 
@@ -233,6 +232,7 @@ class DMAnnouncements(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._stalled: TTLDict[int, bool] = TTLDict(ttl=600, maxsize=5000)  # servers not worth waiting for now
+        self._removed: TTLDict[tuple[int, int], bool] = TTLDict(ttl=300, maxsize=20000)  # just kicked or banned
         self._next_dm_at = 0.0  # monotonic; counts from the end of the last send, which can be slow
 
     async def cog_ready(self) -> None:
@@ -486,8 +486,26 @@ class DMAnnouncements(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: nextcord.Member) -> None:
-        if not member.bot and runtime_state.db_available:
-            await service.member_left(member.guild.id, member.id)
+        if member.bot or member.pending or not runtime_state.db_available:
+            return
+        key = (member.guild.id, member.id)
+        if key in self._removed or not await guild_modules_service.enabled(member.guild.id, service.MODULE):
+            return
+        await service.member_left(*key)
+        if key in self._removed:  # the kick or ban was reported while saving
+            await service.member_removed(*key)
+
+    async def _mark_removed(self, guild_id: int, user_id: int) -> None:
+        """Discord reports a kick or ban separately from the leave, in either order."""
+        self._removed.set((guild_id, user_id), True)
+        if runtime_state.db_available:
+            await service.member_removed(guild_id, user_id)
+
+    @commands.Cog.listener()
+    async def on_guild_audit_log_entry_create(self, entry: nextcord.AuditLogEntry) -> None:
+        user_id = getattr(entry.target, 'id', None)
+        if entry.action is nextcord.AuditLogAction.kick and isinstance(user_id, int):
+            await self._mark_removed(entry.guild.id, user_id)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: nextcord.Member) -> None:
@@ -496,8 +514,7 @@ class DMAnnouncements(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_ban(self, guild: nextcord.Guild, user: nextcord.User | nextcord.Member) -> None:
-        if runtime_state.db_available:
-            await service.member_banned(guild.id, user.id)
+        await self._mark_removed(guild.id, user.id)
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: nextcord.Interaction) -> None:
@@ -522,14 +539,6 @@ class DMAnnouncements(commands.Cog):
         guild = self.bot.get_guild(guild_id)
         name = guild.name if guild else 'that server'
         async with db.transaction() as conn:
-            if action == 'after':
-                if guild is None or guild.get_member(user_id) is None:
-                    return 'You can only allow this while you are a member of the server.'
-                await service.allow_after_leaving(conn, user_id, guild_id)
-                return (
-                    f'If you leave {name}, it may send you one message within {service.FORMER_WINDOW.days} days. '
-                    'It only arrives if you still share another server with VEKA. Press Stop to take this back.'
-                )
             if action == 'start':
                 await service.set_stopped(conn, user_id, guild_id, False)
                 return f'You will get announcements from {name} by DM. You can stop at any time.'
@@ -570,9 +579,9 @@ class DMAnnouncements(commands.Cog):
             text = ERROR_TEXT.get(error, ERROR_TEXT['preview_failed'])
             if error == 'nobody_reachable' and campaign['audience'] == 'former':
                 text += (
-                    ' Discord only lets a bot message people who left if they still share another server with it, and '
-                    'VEKA also needs their permission from before they left. For everyone else, share an invite '
-                    'link where they follow you.'
+                    f' This reaches people who left in the last {service.FORMER_WINDOW.days} days and still share '
+                    'another server with VEKA. Discord blocks bot DMs to everyone else who left (error 50278), so '
+                    'share an invite link where they follow you.'
                 )
             await self._refuse(source, text)
             return
@@ -621,7 +630,9 @@ class DMAnnouncements(commands.Cog):
         summary = await service.summary(source.guild.id)
         campaign = await service.active_campaign(source.guild.id)
         lines = [progress_text(campaign) if campaign else 'No announcement in progress.', '']
-        lines.append(f'{summary["stopped"]} members stopped, {summary["former"]} people who left can still be asked.')
+        lines.append(
+            f'{summary["stopped"]} members stopped, {summary["former"]} people who left can still get one message.'
+        )
         if summary['next_allowed_at']:
             next_at = int(datetime.fromisoformat(summary['next_allowed_at']).timestamp())
             lines.append(f'Next announcement possible <t:{next_at}:R>.')
@@ -641,7 +652,7 @@ class DMAnnouncements(commands.Cog):
             f'Announcements from {source.guild.name}',
             'This server can send members its announcements by DM. You are included unless you stop.\n\n'
             'An announcement can go to everyone, to one role, or to members who have been quiet for a while. If you '
-            f'also allow it, you can get one message within {service.FORMER_WINDOW.days} days of leaving.',
+            f'leave, you can get one message within {service.FORMER_WINDOW.days} days, unless you stopped.',
             contributor_source=__name__,
         )
         outcome = await outbound.send(
@@ -712,7 +723,7 @@ class DMAnnouncements(commands.Cog):
     ) -> None:
         await self._compose(interaction, audience='inactive', inactive_days=days)
 
-    @announce.subcommand(name='former', description='Invite back people who left and allowed one message')
+    @announce.subcommand(name='former', description='Invite back people who left and still share a server with VEKA')
     @guild_administrator_only()
     @safe_slash_command(requires_db=True)
     async def announce_former(self, interaction: nextcord.Interaction) -> None:
@@ -796,12 +807,6 @@ class DMAnnouncements(commands.Cog):
     @safe_slash_command(requires_db=True)
     async def dms_start(self, interaction: nextcord.Interaction) -> None:
         text = await self.apply_choice(interaction.user.id, interaction.guild.id, 'start')
-        await safe_send(interaction, content=text, ephemeral=True)
-
-    @dms.subcommand(name='afterleaving', description='Allow one message if you leave this server')
-    @safe_slash_command(requires_db=True)
-    async def dms_after(self, interaction: nextcord.Interaction) -> None:
-        text = await self.apply_choice(interaction.user.id, interaction.guild.id, 'after')
         await safe_send(interaction, content=text, ephemeral=True)
 
     @dms.subcommand(name='status', description='Show your current choice')
@@ -923,12 +928,6 @@ class DMAnnouncements(commands.Cog):
     @safe_command(requires_db=True)
     async def dms_start_prefix(self, ctx: commands.Context) -> None:
         await safe_send(ctx, await self.apply_choice(ctx.author.id, ctx.guild.id, 'start'))
-
-    @dms_prefix.command(name='afterleaving')
-    @commands.guild_only()
-    @safe_command(requires_db=True)
-    async def dms_after_prefix(self, ctx: commands.Context) -> None:
-        await safe_send(ctx, await self.apply_choice(ctx.author.id, ctx.guild.id, 'after'))
 
 
 def setup(bot: commands.Bot) -> None:
