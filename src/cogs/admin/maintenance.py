@@ -66,8 +66,8 @@ RETENTION_RULES: tuple[tuple[str, str, int], ...] = (
         RETENTION_DM_DISPATCH_DAYS,
     ),
     (
-        'dm_preferences',
-        'DELETE FROM dm_preferences WHERE stopped_at IS NULL AND left_at < NOW() - make_interval(days => $1)',
+        'dm_departures',
+        'DELETE FROM dm_departures WHERE left_at < NOW() - make_interval(days => $1)',
         RETENTION_DM_FORMER_DAYS,
     ),
     (
@@ -133,6 +133,7 @@ GUILD_PURGE_STATEMENTS: tuple[str, ...] = (
     'DELETE FROM honeypot_logging_config WHERE guild_id = $1',
     # A missing preference defaults to on. Keep stops even if the bot later rejoins.
     'DELETE FROM dm_preferences WHERE guild_id = $1 AND stopped_at IS NULL',
+    'DELETE FROM dm_departures WHERE guild_id = $1',
     'DELETE FROM dm_campaigns WHERE guild_id = $1',  # cascades to recipients
     'DELETE FROM dm_dispatch_log WHERE guild_id = $1',
     'DELETE FROM massunban_jobs WHERE guild_id = $1',

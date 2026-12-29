@@ -168,6 +168,10 @@ _EXPORT_QUERIES: tuple[tuple[str, str], ...] = (
         'SELECT to_jsonb(t) FROM dm_preferences t WHERE t.user_id = $1::text::bigint',
     ),
     (
+        'dm_departures',
+        'SELECT to_jsonb(t) FROM dm_departures t WHERE t.user_id = $1::text::bigint',
+    ),
+    (
         'dm_campaign_recipients',
         'SELECT to_jsonb(t) FROM dm_campaign_recipients t WHERE t.user_id = $1::text::bigint',
     ),

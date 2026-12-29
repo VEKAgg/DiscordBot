@@ -12,6 +12,7 @@ allowance, and nothing here may work around Discord's own protections.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -38,6 +39,8 @@ GUILD_COOLDOWN = timedelta(hours=24)
 FORMER_COOLDOWN = timedelta(days=30)
 FORMER_WINDOW = timedelta(days=90)  # how long after leaving someone may still be contacted, once
 MEMBER_COOLDOWN = timedelta(hours=24)  # one campaign DM per person, whichever server it is from
+DEPARTURE_SETTLE = timedelta(minutes=10)  # time for Discord to report that a departure was a kick or ban
+LEFT_LIST_PER_DAY = 10  # people an administrator may be shown per server and rolling 24 h, to write to personally
 CLOSED_DM_MEMORY = timedelta(days=30)
 CAMPAIGN_LIFETIME = timedelta(days=30)
 MAX_CONSECUTIVE_FAILURES = 5
@@ -69,10 +72,15 @@ class Claim:
 
 async def member_preferences(user_id: int) -> dict[str, Any]:
     rows = await db.fetch(
-        """SELECT p.guild_id, s.name AS guild_name, p.stopped_at, p.include_after_leaving, p.left_at, p.changed_at
-           FROM dm_preferences p LEFT JOIN bot_guild_snapshot s ON s.guild_id = p.guild_id
-           WHERE p.user_id = $1 ORDER BY p.changed_at DESC""",
+        """SELECT guild_id, s.name AS guild_name, p.stopped_at, d.left_at,
+                  COALESCE(d.used_at IS NULL AND d.left_at > NOW() - $2::interval, FALSE) AS after_leaving,
+                  COALESCE(p.changed_at, d.left_at) AS changed_at
+           FROM (SELECT * FROM dm_preferences WHERE user_id = $1) p
+           FULL JOIN (SELECT * FROM dm_departures WHERE user_id = $1) d USING (guild_id)
+           LEFT JOIN bot_guild_snapshot s USING (guild_id)
+           ORDER BY changed_at DESC""",
         user_id,
+        FORMER_WINDOW,
     )
     return {
         'stopped_everywhere': any(r['guild_id'] == EVERYWHERE and r['stopped_at'] for r in rows),
@@ -81,7 +89,7 @@ async def member_preferences(user_id: int) -> dict[str, Any]:
                 'guild_id': str(r['guild_id']),
                 'guild_name': r['guild_name'],
                 'stopped': r['stopped_at'] is not None,
-                'include_after_leaving': r['include_after_leaving'],
+                'include_after_leaving': r['after_leaving'],  # their one message after leaving is still unused
                 'left_at': _iso(r['left_at']),
                 'changed_at': _iso(r['changed_at']),
             }
@@ -91,15 +99,12 @@ async def member_preferences(user_id: int) -> dict[str, Any]:
     }
 
 
+_STOPPED_SQL = """SELECT stopped_at IS NOT NULL FROM dm_preferences
+                  WHERE user_id = $1 AND guild_id IN ($2, 0) ORDER BY guild_id DESC LIMIT 1"""
+
+
 async def is_stopped(user_id: int, guild_id: int) -> bool:
-    return bool(
-        await db.fetchval(
-            """SELECT stopped_at IS NOT NULL FROM dm_preferences
-               WHERE user_id = $1 AND guild_id IN ($2, 0) ORDER BY guild_id DESC LIMIT 1""",
-            user_id,
-            guild_id,
-        )
-    )
+    return bool(await db.fetchval(_STOPPED_SQL, user_id, guild_id))
 
 
 async def _lock_member(conn, user_id: int) -> None:
@@ -117,16 +122,20 @@ async def set_stopped(conn, user_id: int, guild_id: int, stopped: bool) -> None:
         """INSERT INTO dm_preferences (guild_id, user_id, stopped_at)
            VALUES ($1, $2, CASE WHEN $3::boolean THEN clock_timestamp() END)
            ON CONFLICT (guild_id, user_id) DO UPDATE
-           SET stopped_at = EXCLUDED.stopped_at, changed_at = clock_timestamp(),
-               include_after_leaving = dm_preferences.include_after_leaving AND NOT $3::boolean""",
+           SET stopped_at = EXCLUDED.stopped_at, changed_at = clock_timestamp()""",
         guild_id,
         user_id,
         stopped,
     )
-    if stopped and guild_id == EVERYWHERE:
+    if not stopped:
+        return
+    await conn.execute(
+        'DELETE FROM dm_departures WHERE user_id = $1 AND $2::bigint IN (0, guild_id)', user_id, guild_id
+    )
+    if guild_id == EVERYWHERE:
         await conn.execute(
             """UPDATE dm_preferences SET stopped_at = COALESCE(stopped_at, clock_timestamp()),
-                   include_after_leaving = FALSE, changed_at = clock_timestamp()
+                   changed_at = clock_timestamp()
                WHERE user_id = $1""",
             user_id,
         )
@@ -157,40 +166,49 @@ async def _pause_if_many_stops(conn, campaign_id: int) -> None:
     )
 
 
-async def member_left(guild_id: int, user_id: int) -> None:
-    """Remember someone who left, so they can get one message. People who stopped are not remembered."""
+async def member_left(guild_id: int, user_id: int, joined_at: datetime | None) -> None:
+    """Remember someone who left, so they can get one message. People who stopped are not remembered.
+
+    Safe to repeat: a known departure starts over only if the person had joined again after it.
+    """
     async with db.transaction() as conn:
         await _lock_member(conn, user_id)
+        if await conn.fetchval(_STOPPED_SQL, user_id, guild_id):
+            return
         await conn.execute(
-            """INSERT INTO dm_preferences (guild_id, user_id, include_after_leaving, left_at)
-               SELECT $1, $2, TRUE, clock_timestamp()
-               WHERE EXISTS (SELECT 1 FROM dm_preferences WHERE guild_id = $1 AND user_id = $2)
-                  OR NOT EXISTS (SELECT 1 FROM dm_preferences
-                                 WHERE guild_id = 0 AND user_id = $2 AND stopped_at IS NOT NULL)
+            """INSERT INTO dm_departures (guild_id, user_id, joined_at) VALUES ($1, $2, $3)
                ON CONFLICT (guild_id, user_id) DO UPDATE
-               SET include_after_leaving = dm_preferences.stopped_at IS NULL, left_at = clock_timestamp()""",
+               SET joined_at = EXCLUDED.joined_at, left_at = clock_timestamp(), used_at = NULL
+               WHERE EXCLUDED.joined_at > dm_departures.left_at""",
             guild_id,
             user_id,
+            joined_at,
         )
 
 
 async def member_joined(guild_id: int, user_id: int) -> None:
-    await db.execute(
-        """UPDATE dm_preferences SET left_at = NULL
-           WHERE guild_id = $1 AND user_id = $2 AND left_at IS NOT NULL""",
-        guild_id,
-        user_id,
-    )
+    await db.execute('DELETE FROM dm_departures WHERE guild_id = $1 AND user_id = $2', guild_id, user_id)
 
 
-async def member_removed(guild_id: int, user_id: int) -> None:
-    """Kicked or banned: do not invite them back."""
-    await db.execute(
-        """UPDATE dm_preferences SET include_after_leaving = FALSE, left_at = NULL
-           WHERE guild_id = $1 AND user_id = $2""",
-        guild_id,
-        user_id,
-    )
+async def member_removed(guild_id: int, user_id: int, *, remember: bool) -> None:
+    """Kicked or banned: never invite them back. Works whether Discord reports this before or after the leave.
+
+    ``remember`` stores the removal in case the leave is still to come. Without it only a known departure changes.
+    """
+    async with db.transaction() as conn:
+        await _lock_member(conn, user_id)
+        await conn.execute(
+            'UPDATE dm_departures SET used_at = clock_timestamp() WHERE guild_id = $1 AND user_id = $2',
+            guild_id,
+            user_id,
+        )
+        if remember and not await conn.fetchval(_STOPPED_SQL, user_id, guild_id):
+            await conn.execute(
+                """INSERT INTO dm_departures (guild_id, user_id, used_at) VALUES ($1, $2, clock_timestamp())
+                   ON CONFLICT (guild_id, user_id) DO NOTHING""",
+                guild_id,
+                user_id,
+            )
 
 
 # ------------------------------------------------------------------ campaigns
@@ -408,9 +426,9 @@ async def list_campaigns(guild_id: int, *, before_id: int | None = None, limit: 
 
 async def summary(guild_id: int) -> dict[str, Any]:
     counts = await db.fetch_one(
-        """SELECT COUNT(*) FILTER (WHERE stopped_at IS NOT NULL) AS stopped,
-                  COUNT(*) FILTER (WHERE include_after_leaving AND left_at > NOW() - $2::interval) AS former
-           FROM dm_preferences WHERE guild_id = $1""",
+        """SELECT (SELECT COUNT(*) FROM dm_preferences WHERE guild_id = $1 AND stopped_at IS NOT NULL) AS stopped,
+                  (SELECT COUNT(*) FROM dm_departures
+                   WHERE guild_id = $1 AND used_at IS NULL AND left_at > NOW() - $2::interval) AS former""",
         guild_id,
         FORMER_WINDOW,
     )
@@ -490,13 +508,63 @@ async def pending_previews() -> list[int]:
 
 
 async def former_candidates(guild_id: int) -> list[int]:
+    """People who left and can still get their one message, the latest first."""
     rows = await db.fetch(
-        """SELECT user_id FROM dm_preferences
-           WHERE guild_id = $1 AND include_after_leaving AND stopped_at IS NULL AND left_at > NOW() - $2::interval""",
+        """SELECT user_id FROM dm_departures
+           WHERE guild_id = $1 AND used_at IS NULL AND left_at > NOW() - $2::interval AND left_at < NOW() - $3::interval
+           ORDER BY left_at DESC""",
         guild_id,
         FORMER_WINDOW,
+        DEPARTURE_SETTLE,
     )
     return [r['user_id'] for r in rows]
+
+
+async def left_list_remaining(guild_id: int, conn=None) -> int:
+    """How many more people this server's administrators may be shown today. The audit log is the count."""
+    shown = await (conn or db).fetchval(
+        """SELECT COALESCE(SUM((details->>'count')::int), 0) FROM audit_logs
+           WHERE guild_id = $1 AND action = 'dm_left_list_shown' AND created_at > NOW() - INTERVAL '24 hours'""",
+        str(guild_id),
+    )
+    return max(0, LEFT_LIST_PER_DAY - shown)
+
+
+async def take_left_list(
+    conn, guild_id: int, actor_id: int, user_ids: list[int], still_allowed: Callable[[], bool]
+) -> list[Any]:
+    """Hand these people to an administrator who will write to them personally. Returns those still allowed.
+
+    This uses up the one message after leaving, so nobody hears from both the bot and a person. ``still_allowed``
+    is asked after every lock is held, because waiting for them can take a while.
+    """
+    await conn.execute('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', f'dm_left_list:{guild_id}')
+    user_ids = sorted(user_ids[: await left_list_remaining(guild_id, conn)])
+    for user_id in user_ids:  # the same lock as a Stop, a kick and a claim, so none of them can cross this list
+        await _lock_member(conn, user_id)
+    if not _allowed(await _lock_switches(conn, guild_id), 'former'):
+        raise CampaignError('module_disabled', 'DM announcements are turned off in this server.')
+    if not still_allowed():
+        raise CampaignError('changed', 'Something changed in the server meanwhile. Try again.')
+    rows = await conn.fetch(
+        """UPDATE dm_departures SET used_at = clock_timestamp()
+           WHERE guild_id = $1 AND user_id = ANY($2::bigint[]) AND used_at IS NULL
+             AND left_at > NOW() - $3::interval AND left_at < NOW() - $4::interval
+           RETURNING user_id, left_at""",
+        guild_id,
+        user_ids,
+        FORMER_WINDOW,
+        DEPARTURE_SETTLE,
+    )
+    if rows:
+        await conn.execute(
+            """INSERT INTO audit_logs (user_id, action, details, guild_id, severity)
+               VALUES ($1, 'dm_left_list_shown', jsonb_build_object('source', 'discord', 'count', $2::int), $3, 'warning')""",
+            str(actor_id),
+            len(rows),
+            str(guild_id),
+        )
+    return sorted(rows, key=lambda r: r['left_at'], reverse=True)
 
 
 async def recently_active(guild_id: int, days: int, candidates: list[int]) -> set[int]:
@@ -710,21 +778,26 @@ async def claim_recipient(campaign_id: int, user_id: int) -> Claim | None:
             campaign['inactive_days'],
         ):
             blocked = 'not_eligible'
-        choice = await conn.fetchrow(
-            """SELECT stopped_at, include_after_leaving, left_at FROM dm_preferences
-               WHERE user_id = $1 AND guild_id IN ($2, 0) ORDER BY guild_id DESC LIMIT 1""",
-            user_id,
-            campaign['guild_id'],
-        )
-        if choice and choice['stopped_at']:
+        if await conn.fetchval(_STOPPED_SQL, user_id, campaign['guild_id']):
             blocked = 'stopped'
-        elif campaign['audience'] == 'former' and not (
-            choice
-            and choice['include_after_leaving']
-            and choice['left_at']
-            and choice['left_at'] > datetime.now(UTC) - FORMER_WINDOW
-        ):
-            blocked = 'not_eligible'
+        elif campaign['audience'] == 'former' and not blocked:
+            # One message per departure, whatever happens to it, and only for the departure that was counted:
+            # someone who came back and left again since then may have been kicked this time.
+            taken = await conn.fetchval(
+                """UPDATE dm_departures SET used_at = clock_timestamp()
+                   WHERE guild_id = $1 AND user_id = $2 AND used_at IS NULL AND left_at > NOW() - $3::interval
+                     AND left_at < LEAST($5::timestamptz, NOW() - $6::interval)
+                     AND EXISTS (SELECT 1 FROM dm_campaign_recipients
+                                 WHERE campaign_id = $4 AND user_id = $2 AND status = 'pending')
+                   RETURNING 1""",
+                campaign['guild_id'],
+                user_id,
+                FORMER_WINDOW,
+                campaign_id,
+                campaign['claimed_at'],
+                DEPARTURE_SETTLE,
+            )
+            blocked = None if taken else 'not_eligible'
         claimed = await conn.fetchval(
             """UPDATE dm_campaign_recipients
                SET status = CASE WHEN $3::text IS NULL THEN 'sending' ELSE 'skipped' END, reason = $3::text,
@@ -744,14 +817,6 @@ async def claim_recipient(campaign_id: int, user_id: int) -> Claim | None:
             user_id,
             campaign['guild_id'],
         )
-        if campaign['audience'] == 'former':
-            # One message per departure, whatever happens to it.
-            await conn.execute(
-                """UPDATE dm_preferences SET include_after_leaving = FALSE, changed_at = clock_timestamp()
-                   WHERE guild_id = $1 AND user_id = $2""",
-                campaign['guild_id'],
-                user_id,
-            )
         await conn.execute(
             """UPDATE dm_campaigns SET last_dispatch_at = clock_timestamp(),
                    first_dispatch_at = COALESCE(first_dispatch_at, clock_timestamp())

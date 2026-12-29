@@ -59,6 +59,10 @@ KIND = 'dm_announcement'
 UNREACHABLE_CODES = {'50007', '50278'}  # closed DMs, no shared server
 SKIPS_PER_TICK = 100
 MEMBER_LIST_TIMEOUT = 20.0
+NO_AUDIT_LOG = (
+    ' VEKA needs the View Audit Log permission to tell leaving from being kicked, so it does not remember anyone '
+    'who leaves until it has it.'
+)
 
 AUDIENCE_TEXT = {
     'members': 'current members',
@@ -232,7 +236,6 @@ class DMAnnouncements(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._stalled: TTLDict[int, bool] = TTLDict(ttl=600, maxsize=5000)  # servers not worth waiting for now
-        self._removed: TTLDict[tuple[int, int], bool] = TTLDict(ttl=300, maxsize=20000)  # just kicked or banned
         self._next_dm_at = 0.0  # monotonic; counts from the end of the last send, which can be slow
 
     async def cog_ready(self) -> None:
@@ -484,28 +487,30 @@ class DMAnnouncements(commands.Cog):
 
     # ------------------------------------------------------------------ member choices
 
+    @staticmethod
+    def _sees_kicks(guild: nextcord.Guild) -> bool:
+        """Without View Audit Log a kick looks like leaving, so nobody is remembered."""
+        return guild.me is not None and guild.me.guild_permissions.view_audit_log
+
     @commands.Cog.listener()
     async def on_member_remove(self, member: nextcord.Member) -> None:
-        if member.bot or member.pending or not runtime_state.db_available:
+        if member.bot or member.pending or not runtime_state.db_available or not self._sees_kicks(member.guild):
             return
-        key = (member.guild.id, member.id)
-        if key in self._removed or not await guild_modules_service.enabled(member.guild.id, service.MODULE):
-            return
-        await service.member_left(*key)
-        if key in self._removed:  # the kick or ban was reported while saving
-            await service.member_removed(*key)
-
-    async def _mark_removed(self, guild_id: int, user_id: int) -> None:
-        """Discord reports a kick or ban separately from the leave, in either order."""
-        self._removed.set((guild_id, user_id), True)
-        if runtime_state.db_available:
-            await service.member_removed(guild_id, user_id)
+        if await guild_modules_service.enabled(member.guild.id, service.MODULE):
+            await service.member_left(member.guild.id, member.id, member.joined_at)
 
     @commands.Cog.listener()
     async def on_guild_audit_log_entry_create(self, entry: nextcord.AuditLogEntry) -> None:
-        user_id = getattr(entry.target, 'id', None)
-        if entry.action is nextcord.AuditLogAction.kick and isinstance(user_id, int):
-            await self._mark_removed(entry.guild.id, user_id)
+        # ``entry.target`` is None here: nextcord looks for the member, who is already gone.
+        user_id = entry._target_id
+        if entry.action is nextcord.AuditLogAction.kick and user_id is not None:
+            await self._removed(entry.guild, user_id)
+
+    async def _removed(self, guild: nextcord.Guild, user_id: int) -> None:
+        if runtime_state.db_available:
+            # Store a new row only where a leave would be stored too.
+            remember = self._sees_kicks(guild) and await guild_modules_service.enabled(guild.id, service.MODULE) is True
+            await service.member_removed(guild.id, user_id, remember=remember)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: nextcord.Member) -> None:
@@ -514,7 +519,7 @@ class DMAnnouncements(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_ban(self, guild: nextcord.Guild, user: nextcord.User | nextcord.Member) -> None:
-        await self._mark_removed(guild.id, user.id)
+        await self._removed(guild, user.id)
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: nextcord.Interaction) -> None:
@@ -583,6 +588,8 @@ class DMAnnouncements(commands.Cog):
                     'another server with VEKA. Discord blocks bot DMs to everyone else who left (error 50278), so '
                     'share an invite link where they follow you.'
                 )
+                if not self._sees_kicks(guild):
+                    text += NO_AUDIT_LOG
             await self._refuse(source, text)
             return
         count = campaign['reachable']
@@ -631,7 +638,7 @@ class DMAnnouncements(commands.Cog):
         campaign = await service.active_campaign(source.guild.id)
         lines = [progress_text(campaign) if campaign else 'No announcement in progress.', '']
         lines.append(
-            f'{summary["stopped"]} members stopped, {summary["former"]} people who left can still get one message.'
+            f'{summary["stopped"]} members stopped, {summary["former"]} people who left have not had their one message.'
         )
         if summary['next_allowed_at']:
             next_at = int(datetime.fromisoformat(summary['next_allowed_at']).timestamp())
@@ -647,12 +654,76 @@ class DMAnnouncements(commands.Cog):
         embed = await info_embed('Recent DM announcements', text[:4000], contributor_source=__name__)
         await safe_send(source, embed=embed, ephemeral=True)
 
+    async def _left_list(self, interaction: nextcord.Interaction) -> None:
+        """A short private list of people the bot itself cannot message."""
+        guild = interaction.guild
+        if guild is None or interaction.user is None:
+            return
+        if not await self._members_loaded(guild):
+            await self._refuse(interaction, 'The member list is still loading. Try again in a few minutes.')
+            return
+        remaining = await service.left_list_remaining(guild.id)
+        if not remaining:
+            await self._refuse(
+                interaction, f'You can see {service.LEFT_LIST_PER_DAY} people a day. Try again tomorrow.'
+            )
+            return
+        candidates = await service.former_candidates(guild.id)
+        people = [user_id for user_id in candidates if not self._shares_server(user_id)][:remaining]
+        names = {}
+        for user_id in people:
+            try:
+                names[user_id] = nextcord.utils.escape_markdown(str(await self.bot.fetch_user(user_id)))
+            except nextcord.HTTPException:
+                names[user_id] = 'Unknown user'
+
+        def still_allowed() -> bool:
+            return self._is_current(guild) and _is_guild_administrator(interaction)
+
+        # Loading names took a while: check everything again.
+        people = [user_id for user_id in people if not self._shares_server(user_id)]
+        try:
+            async with db.transaction() as conn:
+                rows = await service.take_left_list(conn, guild.id, interaction.user.id, people, still_allowed)
+        except CampaignError as exc:
+            await self._refuse(interaction, exc.message)
+            return
+        if not rows:
+            text = (
+                'Nobody new to show. People who stopped, were kicked or banned, or were shown before are left out, and '
+                'someone who just left appears after about 10 minutes.'
+            )
+            if not self._sees_kicks(guild):
+                text += NO_AUDIT_LOG
+            if len(candidates) > len(people):
+                text += ' The bot can message some people itself with `/dmannounce former`.'
+            await self._refuse(interaction, text)
+            return
+        lines = [
+            f'[{names[row["user_id"]]}](https://discord.com/users/{row["user_id"]}) `{row["user_id"]}` '
+            f'left <t:{int(row["left_at"].timestamp())}:R>'
+            for row in rows
+        ]
+        embed = await info_embed(
+            'People who left',
+            '\n'.join(lines)
+            + '\n\nWrite to them yourself, one at a time, and mention something you remember about them. Sending the '
+            'same message to many people is spam to Discord and can cost you your account, and so can any script. '
+            'If someone does not answer, leave it there.\nEach person is shown only once.',
+            contributor_source=__name__,
+        )
+        if not still_allowed():  # nothing may be shown to someone who just lost the role
+            await self._refuse(interaction, 'Something changed in the server meanwhile. Try again.')
+            return
+        await safe_send(interaction, embed=embed, ephemeral=True)
+
     async def _panel(self, source: commands.Context | nextcord.Interaction, channel: Any) -> None:
         embed = await info_embed(
             f'Announcements from {source.guild.name}',
             'This server can send members its announcements by DM. You are included unless you stop.\n\n'
             'An announcement can go to everyone, to one role, or to members who have been quiet for a while. If you '
-            f'leave, you can get one message within {service.FORMER_WINDOW.days} days, unless you stopped.',
+            f'leave, you can get one message within {service.FORMER_WINDOW.days} days, from the bot or an administrator, '
+            'unless you stopped.',
             contributor_source=__name__,
         )
         outcome = await outbound.send(
@@ -751,6 +822,14 @@ class DMAnnouncements(commands.Cog):
     @safe_slash_command(requires_db=True)
     async def announce_history(self, interaction: nextcord.Interaction) -> None:
         await self._history(interaction)
+
+    # No prefix version: the answer names people, and only a slash command can answer privately.
+    @announce.subcommand(name='left', description='Privately show a few people who left, to write to them yourself')
+    @guild_administrator_only()
+    @safe_slash_command(requires_db=True)
+    async def announce_left(self, interaction: nextcord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        await self._left_list(interaction)
 
     @announce.subcommand(name='pause', description='Pause the announcement in progress')
     @guild_administrator_only()

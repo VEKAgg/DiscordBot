@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,7 +25,7 @@ pytestmark = [
 
 GUILD = 7100
 ADMIN = 1
-TABLES = 'dm_preferences, dm_campaigns, dm_campaign_recipients, dm_dispatch_log'
+TABLES = 'dm_preferences, dm_departures, dm_campaigns, dm_campaign_recipients, dm_dispatch_log'
 
 
 @pytest_asyncio.fixture(loop_scope='module')
@@ -60,6 +61,12 @@ async def claimed(campaign_id, user) -> service.Claim:
     claim = await service.claim_recipient(campaign_id, user)
     assert claim is not None
     return claim
+
+
+async def leave(pg, user, guild=GUILD, joined=None, settled=True):
+    await service.member_left(guild, user, joined or datetime(2026, 1, 1, tzinfo=UTC))
+    if settled:  # past the wait for a late kick or ban report
+        await pg.execute("UPDATE dm_departures SET left_at = left_at - INTERVAL '11 minutes' WHERE user_id = $1", user)
 
 
 async def refusal(awaitable) -> str:
@@ -145,30 +152,52 @@ async def test_confirm_needs_the_author_and_the_exact_count(pg):
 async def test_people_who_left_get_one_message_unless_they_stopped_or_were_removed(pg):
     await stop(pg, 71)
     await stop(pg, 72, service.EVERYWHERE)
-    for user in (70, 71, 72, 73, 74):
-        await service.member_left(GUILD, user)
-    await service.member_removed(GUILD, 73)  # kicked or banned
+    for user in (70, 71, 72, 73, 74, 75):
+        await leave(pg, user)
+    await service.member_removed(GUILD, 73, remember=True)  # kicked or banned
     await service.member_joined(GUILD, 74)  # already back
+    await stop(pg, 75, service.EVERYWHERE)  # stopped after leaving
+    await leave(pg, 76, settled=False)  # may still turn out to be a kick
     assert await service.former_candidates(GUILD) == [70]
-    assert not await pg.fetchval('SELECT 1 FROM dm_preferences WHERE user_id = 72 AND guild_id = $1', GUILD)
+    stored = {r['user_id'] for r in await pg.fetch('SELECT user_id FROM dm_departures')}
+    assert stored == {70, 73, 76}  # nobody who stopped or came back
     campaign = await running(pg, [70], 'former')
     assert await service.claim_recipient(campaign['id'], 70)
     assert await service.former_candidates(GUILD) == []  # used up, even if the send then fails
+
+
+async def test_a_departure_starts_over_only_after_joining_again(pg):
+    await leave(pg, 77)
+    async with pg.transaction() as conn:
+        assert len(await service.take_left_list(conn, GUILD, ADMIN, [77], lambda: True)) == 1
+    await leave(pg, 77)  # the same departure reported twice
+    assert await service.former_candidates(GUILD) == []
+    await leave(pg, 77, joined=datetime.now(UTC) + timedelta(seconds=1))  # joined again, then left again
+    assert await service.former_candidates(GUILD) == [77]
 
 
 async def test_kicks_and_bans_are_not_remembered_whichever_event_comes_first(pg, monkeypatch):
     enabled = AsyncMock(return_value=True)
     monkeypatch.setattr(cog_module.guild_modules_service, 'enabled', enabled)
     monkeypatch.setattr(cog_module.runtime_state, 'db_available', True)
+    monkeypatch.setattr(service, 'DEPARTURE_SETTLE', timedelta(0))
     cog = cog_module.DMAnnouncements(MagicMock())
     guild = MagicMock(id=GUILD)
+    guild.get_member.return_value = None  # as in production: the member is gone before the entry arrives
 
     def member(user_id, bot=False, pending=False):
-        return MagicMock(id=user_id, guild=guild, bot=bot, pending=pending)
+        joined = datetime(2026, 1, 1, tzinfo=UTC)
+        return MagicMock(id=user_id, guild=guild, bot=bot, pending=pending, joined_at=joined)
 
-    kick = MagicMock(action=nextcord.AuditLogAction.kick, target=MagicMock(id=181), guild=guild)
+    def kick(user_id):  # the real nextcord entry, not a stand-in
+        data = {'id': '1', 'user_id': '5', 'target_id': str(user_id), 'action_type': 20}
+        return nextcord.AuditLogEntry(auto_moderation_rules={}, users={}, data=data, guild=guild)  # type: ignore
+
+    assert kick(181).target is None
     await cog.on_member_remove(member(181))
-    await cog.on_guild_audit_log_entry_create(kick)
+    await cog.on_guild_audit_log_entry_create(kick(181))
+    await cog.on_guild_audit_log_entry_create(kick(187))
+    await cog.on_member_remove(member(187))
     await cog.on_member_ban(guild, MagicMock(id=182))
     await cog.on_member_remove(member(182))
     await cog.on_member_remove(member(183, bot=True))
@@ -176,8 +205,11 @@ async def test_kicks_and_bans_are_not_remembered_whichever_event_comes_first(pg,
     await cog.on_member_remove(member(185))
     enabled.return_value = False  # feature off: nobody is remembered
     await cog.on_member_remove(member(186))
+    enabled.return_value = True
+    guild.me.guild_permissions.view_audit_log = False  # could not tell a kick apart
+    await cog.on_member_remove(member(188))
     assert await service.former_candidates(GUILD) == [185]
-    assert await pg.fetchval('SELECT COUNT(*) FROM dm_preferences WHERE user_id IN (182, 183, 184, 186)') == 0
+    assert await pg.fetchval('SELECT COUNT(*) FROM dm_departures WHERE user_id IN (183, 184, 186, 188)') == 0
 
 
 async def test_failures_and_stops_pause_the_campaign(pg):
@@ -289,7 +321,7 @@ async def test_unsent_claim_goes_back_but_never_allows_a_second_message_after_le
     assert await pg.fetchval('SELECT COUNT(*) FROM dm_dispatch_log') == 0
     assert await service.claim_recipient(campaign['id'], 121)
 
-    await service.member_left(GUILD + 1, 122)
+    await leave(pg, 122, GUILD + 1)
     former = await running(pg, [122], 'former', guild=GUILD + 1)
     claim = await claimed(former['id'], 122)
     await stop(pg, 122, GUILD + 1)
@@ -454,3 +486,98 @@ async def test_confirming_from_discord_and_the_dashboard_at_once_does_not_deadlo
 
         results = await asyncio.wait_for(asyncio.gather(confirm(True), confirm(False), return_exceptions=True), 10)
         assert sorted(type(r).__name__ for r in results) == ['CampaignError', 'Record']  # one wins, one is told
+
+
+async def test_left_list_is_private_small_and_shows_each_person_once(pg, monkeypatch, mock_interaction):
+    await pg.execute("DELETE FROM audit_logs WHERE action = 'dm_left_list_shown'")
+    for user in range(200, 220):
+        await leave(pg, user)
+    await stop(pg, 200)
+    await service.member_removed(GUILD, 201, remember=True)
+    admin = MagicMock(id=ADMIN)
+    guild = MagicMock(id=GUILD, unavailable=False, chunked=True, owner_id=5)
+    guild.get_member = {ADMIN: admin}.get
+    other = MagicMock(id=GUILD + 1)
+    other.get_member = lambda uid: MagicMock() if uid == 202 else None  # the bot can message this one itself
+    bot = MagicMock(guilds=[guild, other], fetch_user=AsyncMock(return_value='some_name'))
+    bot.get_guild.return_value = guild
+    cog = cog_module.DMAnnouncements(bot)
+    mock_interaction.guild = guild
+    mock_interaction.user = SimpleNamespace(id=ADMIN)
+    replies: list = []
+
+    async def reply(_target, *_args, **kwargs):
+        assert kwargs['ephemeral'] is True
+        replies.append(kwargs['embed'].description)
+
+    def listed():
+        return {user for user in range(200, 220) if f'`{user}`' in replies[-1]}
+
+    monkeypatch.setattr(cog_module, 'safe_send', reply)
+
+    async def loses_admin(_user_id):
+        admin.guild_permissions.administrator = False
+        return 'some_name'
+
+    bot.fetch_user = loses_admin  # while the names load
+    await cog._left_list(mock_interaction)
+    assert not listed() and await service.left_list_remaining(GUILD) == service.LEFT_LIST_PER_DAY
+    admin.guild_permissions.administrator = True
+
+    async def someone_stops(user_id):
+        if user_id == 219:
+            await stop(pg, 219)
+        return 'some_name'
+
+    bot.fetch_user = someone_stops
+    await cog._left_list(mock_interaction)
+    shown = listed()
+    assert len(shown) == service.LEFT_LIST_PER_DAY - 1 and not shown & {200, 201, 202, 219}
+    assert not shown & set(await service.former_candidates(GUILD))  # the bot will not message them as well
+
+    await cog._left_list(mock_interaction)
+    assert len(listed()) == 1 and not listed() & shown  # the rest of today's ten
+    await cog._left_list(mock_interaction)
+    assert 'Try again tomorrow' in replies[-1]
+
+    await pg.execute("DELETE FROM audit_logs WHERE action = 'dm_left_list_shown'")
+    await pg.execute("UPDATE guild_modules SET disabled = ARRAY['dm_announcements'] WHERE guild_id = $1", GUILD)
+    await cog._left_list(mock_interaction)
+    assert 'turned off' in replies[-1]
+
+
+async def test_an_old_campaign_never_reaches_a_newer_departure(pg):
+    await leave(pg, 78)
+    campaign = await running(pg, [78], 'former')
+    await service.member_joined(GUILD, 78)
+    await leave(pg, 78, joined=datetime.now(UTC), settled=False)  # perhaps a kick, not reported yet
+    assert await service.claim_recipient(campaign['id'], 78) is None
+    assert await pg.fetchval('SELECT used_at FROM dm_departures WHERE user_id = 78') is None  # still theirs for later
+
+
+async def test_list_rechecks_the_administrator_after_waiting_for_a_lock(pg):
+    await leave(pg, 79)
+    allowed = {'value': True}
+
+    async def take():
+        async with pg.transaction() as conn:
+            return await service.take_left_list(conn, GUILD, ADMIN, [79], lambda: allowed['value'])
+
+    async with pg.transaction() as conn:
+        await service._lock_member(conn, 79)
+        task = asyncio.create_task(take())
+        await asyncio.sleep(0.1)
+        assert not task.done()
+        allowed['value'] = False
+    assert await refusal(task) == 'changed'
+    assert await service.former_candidates(GUILD) == [79]  # not used up
+
+
+async def test_a_removal_stores_nobody_who_stopped_or_where_leaving_is_not_stored(pg):
+    await stop(pg, 80)
+    await service.member_removed(GUILD, 80, remember=True)
+    await service.member_removed(GUILD, 81, remember=False)
+    assert await pg.fetchval('SELECT COUNT(*) FROM dm_departures') == 0
+    await leave(pg, 82)
+    await service.member_removed(GUILD, 82, remember=False)
+    assert await service.former_candidates(GUILD) == []

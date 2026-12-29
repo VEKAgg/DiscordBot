@@ -192,6 +192,7 @@ async def update_preference(body: PreferenceUpdate, principal: User, guild_id: i
         if guild_id and guild_id not in principal.identity.guilds:
             known = await conn.fetchval(
                 """SELECT EXISTS (SELECT 1 FROM dm_preferences WHERE guild_id = $1 AND user_id = $2)
+                       OR EXISTS (SELECT 1 FROM dm_departures WHERE guild_id = $1 AND user_id = $2)
                        OR EXISTS (SELECT 1 FROM dm_campaign_recipients r JOIN dm_campaigns c ON c.id = r.campaign_id
                                   WHERE c.guild_id = $1 AND r.user_id = $2)""",
                 guild_id,
