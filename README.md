@@ -47,6 +47,7 @@ All settings are environment variables; see `.env.example`.
 | `DATABASE_URL` | PostgreSQL DSN (or set `POSTGRES_HOST/PORT/DB/USER/PASSWORD`) |
 | `VEKA_CORE_URL`, `VEKA_CORE_SERVICE_KEY`, `VEKA_CORE_INSTALLATION_ID` | Canonical marketplace service origin, scoped installation key and stable service-key name |
 | `FEED_MAX_*` | RSS feed limits |
+| `DM_CAMPAIGN_DAILY_CAP` | DM announcements a day for the whole bot (100, at most 500) |
 | `RETENTION_*_DAYS` | Data retention overrides |
 | `LOG_LEVEL`, `ENVIRONMENT` | Logging and environment |
 | `API_*` | Dashboard API settings (API process only) |

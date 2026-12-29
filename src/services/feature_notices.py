@@ -22,6 +22,7 @@ from src.utils.outbound import outbound
 logger = logging.getLogger('VEKA.notices')
 
 SITE_URL = os.getenv('VEKA_SITE_URL', 'https://veka.gg').rstrip('/')
+DM_ANNOUNCEMENTS_NOTICE = 'dm_announcements_v1'
 DEFAULTS_NOTICE = 'defaults_v1'  # the first-run message listing everything on by default
 OFF_PREFIX = 'veka:off:'  # custom_id: veka:off:<module id or setting column>:<guild_id>
 # Settings a notice may switch off, with their labels. Everything else must be a module ID.

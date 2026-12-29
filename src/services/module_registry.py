@@ -92,6 +92,14 @@ MODULES = (
         'utility',
         ('admin broadcast', 'admin pingsquad'),
     ),
+    # /dms stays usable when this is off: members can always stop.
+    Module(
+        'dm_announcements',
+        'DM announcements',
+        'Announcements by DM to members, a role, quiet members or people who left. Members can stop at any time.',
+        'community',
+        ('dmannounce',),
+    ),
     Module(
         'export', 'Export', 'Export server messages.', 'utility', ('exportchat',), permissions=('READ_MESSAGE_HISTORY',)
     ),

@@ -58,6 +58,10 @@ FEED_MAX_POSTS_PER_GUILD_PER_CYCLE = max(1, int(os.getenv('FEED_MAX_POSTS_PER_GU
 # Data retention (nightly maintenance job, days; optional overrides)
 RETENTION_ACTIVITY_LOG_DAYS = max(7, int(os.getenv('RETENTION_ACTIVITY_LOG_DAYS', '90')))
 RETENTION_HONEYPOT_EVENTS_DAYS = max(7, int(os.getenv('RETENTION_HONEYPOT_EVENTS_DAYS', '180')))
+RETENTION_DM_RECIPIENTS_DAYS = max(30, int(os.getenv('RETENTION_DM_RECIPIENTS_DAYS', '30')))
+RETENTION_DM_CAMPAIGNS_DAYS = max(30, int(os.getenv('RETENTION_DM_CAMPAIGNS_DAYS', '400')))
+RETENTION_DM_DISPATCH_DAYS = 2  # Must outlive the rolling 24-hour quota.
+RETENTION_DM_FORMER_DAYS = 90
 RETENTION_MASSUNBAN_ITEMS_DAYS = max(7, int(os.getenv('RETENTION_MASSUNBAN_ITEMS_DAYS', '180')))
 RETENTION_WITHDRAWN_LISTING_IMAGES_DAYS = max(1, int(os.getenv('RETENTION_WITHDRAWN_LISTING_IMAGES_DAYS', '30')))
 # Privacy policy retention (owner decision 2026-11-21): moderation records, audit trail and departed servers.

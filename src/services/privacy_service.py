@@ -164,6 +164,22 @@ _EXPORT_QUERIES: tuple[tuple[str, str], ...] = (
            WHERE t.updated_by = $1::text::bigint""",
     ),
     (
+        'dm_preferences',
+        'SELECT to_jsonb(t) FROM dm_preferences t WHERE t.user_id = $1::text::bigint',
+    ),
+    (
+        'dm_campaign_recipients',
+        'SELECT to_jsonb(t) FROM dm_campaign_recipients t WHERE t.user_id = $1::text::bigint',
+    ),
+    (
+        'dm_campaigns',
+        'SELECT to_jsonb(t) FROM dm_campaigns t WHERE t.created_by = $1::text::bigint',
+    ),
+    (
+        'dm_dispatch_log',
+        'SELECT to_jsonb(t) FROM dm_dispatch_log t WHERE t.user_id = $1::text::bigint',
+    ),
+    (
         'massunban_job_items',
         """SELECT to_jsonb(t) - 'banned_by' FROM massunban_job_items t
            WHERE t.target_user_id = $1""",
