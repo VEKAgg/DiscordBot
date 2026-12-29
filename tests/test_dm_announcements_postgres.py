@@ -154,7 +154,7 @@ async def test_people_who_left_get_one_message_unless_they_stopped_or_were_remov
     await stop(pg, 72, service.EVERYWHERE)
     for user in (70, 71, 72, 73, 74, 75):
         await leave(pg, user)
-    await service.member_removed(GUILD, 73)  # kicked or banned
+    await service.member_removed(GUILD, 73, remember=True)  # kicked or banned
     await service.member_joined(GUILD, 74)  # already back
     await stop(pg, 75, service.EVERYWHERE)  # stopped after leaving
     await leave(pg, 76, settled=False)  # may still turn out to be a kick
@@ -169,7 +169,7 @@ async def test_people_who_left_get_one_message_unless_they_stopped_or_were_remov
 async def test_a_departure_starts_over_only_after_joining_again(pg):
     await leave(pg, 77)
     async with pg.transaction() as conn:
-        assert len(await service.take_left_list(conn, GUILD, ADMIN, [77])) == 1
+        assert len(await service.take_left_list(conn, GUILD, ADMIN, [77], lambda: True)) == 1
     await leave(pg, 77)  # the same departure reported twice
     assert await service.former_candidates(GUILD) == []
     await leave(pg, 77, joined=datetime.now(UTC) + timedelta(seconds=1))  # joined again, then left again
@@ -493,7 +493,7 @@ async def test_left_list_is_private_small_and_shows_each_person_once(pg, monkeyp
     for user in range(200, 220):
         await leave(pg, user)
     await stop(pg, 200)
-    await service.member_removed(GUILD, 201)
+    await service.member_removed(GUILD, 201, remember=True)
     admin = MagicMock(id=ADMIN)
     guild = MagicMock(id=GUILD, unavailable=False, chunked=True, owner_id=5)
     guild.get_member = {ADMIN: admin}.get
@@ -544,3 +544,40 @@ async def test_left_list_is_private_small_and_shows_each_person_once(pg, monkeyp
     await pg.execute("UPDATE guild_modules SET disabled = ARRAY['dm_announcements'] WHERE guild_id = $1", GUILD)
     await cog._left_list(mock_interaction)
     assert 'turned off' in replies[-1]
+
+
+async def test_an_old_campaign_never_reaches_a_newer_departure(pg):
+    await leave(pg, 78)
+    campaign = await running(pg, [78], 'former')
+    await service.member_joined(GUILD, 78)
+    await leave(pg, 78, joined=datetime.now(UTC), settled=False)  # perhaps a kick, not reported yet
+    assert await service.claim_recipient(campaign['id'], 78) is None
+    assert await pg.fetchval('SELECT used_at FROM dm_departures WHERE user_id = 78') is None  # still theirs for later
+
+
+async def test_list_rechecks_the_administrator_after_waiting_for_a_lock(pg):
+    await leave(pg, 79)
+    allowed = {'value': True}
+
+    async def take():
+        async with pg.transaction() as conn:
+            return await service.take_left_list(conn, GUILD, ADMIN, [79], lambda: allowed['value'])
+
+    async with pg.transaction() as conn:
+        await service._lock_member(conn, 79)
+        task = asyncio.create_task(take())
+        await asyncio.sleep(0.1)
+        assert not task.done()
+        allowed['value'] = False
+    assert await refusal(task) == 'changed'
+    assert await service.former_candidates(GUILD) == [79]  # not used up
+
+
+async def test_a_removal_stores_nobody_who_stopped_or_where_leaving_is_not_stored(pg):
+    await stop(pg, 80)
+    await service.member_removed(GUILD, 80, remember=True)
+    await service.member_removed(GUILD, 81, remember=False)
+    assert await pg.fetchval('SELECT COUNT(*) FROM dm_departures') == 0
+    await leave(pg, 82)
+    await service.member_removed(GUILD, 82, remember=False)
+    assert await service.former_candidates(GUILD) == []

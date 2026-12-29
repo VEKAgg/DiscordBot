@@ -503,8 +503,14 @@ class DMAnnouncements(commands.Cog):
     async def on_guild_audit_log_entry_create(self, entry: nextcord.AuditLogEntry) -> None:
         # ``entry.target`` is None here: nextcord looks for the member, who is already gone.
         user_id = entry._target_id
-        if entry.action is nextcord.AuditLogAction.kick and user_id is not None and runtime_state.db_available:
-            await service.member_removed(entry.guild.id, user_id)
+        if entry.action is nextcord.AuditLogAction.kick and user_id is not None:
+            await self._removed(entry.guild, user_id)
+
+    async def _removed(self, guild: nextcord.Guild, user_id: int) -> None:
+        if runtime_state.db_available:
+            # Store a new row only where a leave would be stored too.
+            remember = self._sees_kicks(guild) and await guild_modules_service.enabled(guild.id, service.MODULE) is True
+            await service.member_removed(guild.id, user_id, remember=remember)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: nextcord.Member) -> None:
@@ -513,8 +519,7 @@ class DMAnnouncements(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_ban(self, guild: nextcord.Guild, user: nextcord.User | nextcord.Member) -> None:
-        if runtime_state.db_available:
-            await service.member_removed(guild.id, user.id)
+        await self._removed(guild, user.id)
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: nextcord.Interaction) -> None:
@@ -671,14 +676,15 @@ class DMAnnouncements(commands.Cog):
                 names[user_id] = nextcord.utils.escape_markdown(str(await self.bot.fetch_user(user_id)))
             except nextcord.HTTPException:
                 names[user_id] = 'Unknown user'
-        # Loading names took a while: check everything again, then answer straight away.
-        if not self._is_current(guild) or not _is_guild_administrator(interaction):
-            await self._refuse(interaction, 'Something changed in the server meanwhile. Try again.')
-            return
+
+        def still_allowed() -> bool:
+            return self._is_current(guild) and _is_guild_administrator(interaction)
+
+        # Loading names took a while: check everything again.
         people = [user_id for user_id in people if not self._shares_server(user_id)]
         try:
             async with db.transaction() as conn:
-                rows = await service.take_left_list(conn, guild.id, interaction.user.id, people)
+                rows = await service.take_left_list(conn, guild.id, interaction.user.id, people, still_allowed)
         except CampaignError as exc:
             await self._refuse(interaction, exc.message)
             return
@@ -706,6 +712,9 @@ class DMAnnouncements(commands.Cog):
             'If someone does not answer, leave it there.\nEach person is shown only once.',
             contributor_source=__name__,
         )
+        if not still_allowed():  # nothing may be shown to someone who just lost the role
+            await self._refuse(interaction, 'Something changed in the server meanwhile. Try again.')
+            return
         await safe_send(interaction, embed=embed, ephemeral=True)
 
     async def _panel(self, source: commands.Context | nextcord.Interaction, channel: Any) -> None:

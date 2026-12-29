@@ -12,6 +12,7 @@ allowance, and nothing here may work around Discord's own protections.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -189,16 +190,25 @@ async def member_joined(guild_id: int, user_id: int) -> None:
     await db.execute('DELETE FROM dm_departures WHERE guild_id = $1 AND user_id = $2', guild_id, user_id)
 
 
-async def member_removed(guild_id: int, user_id: int) -> None:
-    """Kicked or banned: never invite them back. Works whether Discord reports this before or after the leave."""
+async def member_removed(guild_id: int, user_id: int, *, remember: bool) -> None:
+    """Kicked or banned: never invite them back. Works whether Discord reports this before or after the leave.
+
+    ``remember`` stores the removal in case the leave is still to come. Without it only a known departure changes.
+    """
     async with db.transaction() as conn:
         await _lock_member(conn, user_id)
         await conn.execute(
-            """INSERT INTO dm_departures (guild_id, user_id, used_at) VALUES ($1, $2, clock_timestamp())
-               ON CONFLICT (guild_id, user_id) DO UPDATE SET used_at = clock_timestamp()""",
+            'UPDATE dm_departures SET used_at = clock_timestamp() WHERE guild_id = $1 AND user_id = $2',
             guild_id,
             user_id,
         )
+        if remember and not await conn.fetchval(_STOPPED_SQL, user_id, guild_id):
+            await conn.execute(
+                """INSERT INTO dm_departures (guild_id, user_id, used_at) VALUES ($1, $2, clock_timestamp())
+                   ON CONFLICT (guild_id, user_id) DO NOTHING""",
+                guild_id,
+                user_id,
+            )
 
 
 # ------------------------------------------------------------------ campaigns
@@ -520,10 +530,13 @@ async def left_list_remaining(guild_id: int, conn=None) -> int:
     return max(0, LEFT_LIST_PER_DAY - shown)
 
 
-async def take_left_list(conn, guild_id: int, actor_id: int, user_ids: list[int]) -> list[Any]:
+async def take_left_list(
+    conn, guild_id: int, actor_id: int, user_ids: list[int], still_allowed: Callable[[], bool]
+) -> list[Any]:
     """Hand these people to an administrator who will write to them personally. Returns those still allowed.
 
-    This uses up the one message after leaving, so nobody hears from both the bot and a person.
+    This uses up the one message after leaving, so nobody hears from both the bot and a person. ``still_allowed``
+    is asked after every lock is held, because waiting for them can take a while.
     """
     await conn.execute('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', f'dm_left_list:{guild_id}')
     user_ids = sorted(user_ids[: await left_list_remaining(guild_id, conn)])
@@ -531,6 +544,8 @@ async def take_left_list(conn, guild_id: int, actor_id: int, user_ids: list[int]
         await _lock_member(conn, user_id)
     if not _allowed(await _lock_switches(conn, guild_id), 'former'):
         raise CampaignError('module_disabled', 'DM announcements are turned off in this server.')
+    if not still_allowed():
+        raise CampaignError('changed', 'Something changed in the server meanwhile. Try again.')
     rows = await conn.fetch(
         """UPDATE dm_departures SET used_at = clock_timestamp()
            WHERE guild_id = $1 AND user_id = ANY($2::bigint[]) AND used_at IS NULL
@@ -766,10 +781,12 @@ async def claim_recipient(campaign_id: int, user_id: int) -> Claim | None:
         if await conn.fetchval(_STOPPED_SQL, user_id, campaign['guild_id']):
             blocked = 'stopped'
         elif campaign['audience'] == 'former' and not blocked:
-            # One message per departure, whatever happens to it.
+            # One message per departure, whatever happens to it, and only for the departure that was counted:
+            # someone who came back and left again since then may have been kicked this time.
             taken = await conn.fetchval(
                 """UPDATE dm_departures SET used_at = clock_timestamp()
                    WHERE guild_id = $1 AND user_id = $2 AND used_at IS NULL AND left_at > NOW() - $3::interval
+                     AND left_at < LEAST($5::timestamptz, NOW() - $6::interval)
                      AND EXISTS (SELECT 1 FROM dm_campaign_recipients
                                  WHERE campaign_id = $4 AND user_id = $2 AND status = 'pending')
                    RETURNING 1""",
@@ -777,6 +794,8 @@ async def claim_recipient(campaign_id: int, user_id: int) -> Claim | None:
                 user_id,
                 FORMER_WINDOW,
                 campaign_id,
+                campaign['claimed_at'],
+                DEPARTURE_SETTLE,
             )
             blocked = None if taken else 'not_eligible'
         claimed = await conn.fetchval(
