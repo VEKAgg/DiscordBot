@@ -19,6 +19,10 @@ from src.config.config import (
     RETENTION_ACTIVITY_LOG_DAYS,
     RETENTION_AUDIT_LOG_DAYS,
     RETENTION_DEPARTED_GUILD_DAYS,
+    RETENTION_DM_CAMPAIGNS_DAYS,
+    RETENTION_DM_DISPATCH_DAYS,
+    RETENTION_DM_FORMER_DAYS,
+    RETENTION_DM_RECIPIENTS_DAYS,
     RETENTION_HONEYPOT_EVENTS_DAYS,
     RETENTION_INACTIVITY_NOTICE_DAYS,
     RETENTION_MASSUNBAN_ITEMS_DAYS,
@@ -42,6 +46,29 @@ RETENTION_RULES: tuple[tuple[str, str, int], ...] = (
         'honeypot_events',
         'DELETE FROM honeypot_events WHERE created_at < NOW() - make_interval(days => $1)',
         RETENTION_HONEYPOT_EVENTS_DAYS,
+    ),
+    (
+        'dm_campaign_recipients',
+        """DELETE FROM dm_campaign_recipients r USING dm_campaigns c
+           WHERE r.campaign_id = c.id AND c.status IN ('completed', 'cancelled', 'failed')
+             AND c.completed_at < NOW() - make_interval(days => $1)""",
+        RETENTION_DM_RECIPIENTS_DAYS,
+    ),
+    (
+        'dm_campaigns',
+        """DELETE FROM dm_campaigns WHERE status IN ('completed', 'cancelled', 'failed')
+             AND completed_at < NOW() - make_interval(days => $1)""",
+        RETENTION_DM_CAMPAIGNS_DAYS,
+    ),
+    (
+        'dm_dispatch_log',
+        'DELETE FROM dm_dispatch_log WHERE attempted_at < NOW() - make_interval(hours => 24 * $1::int)',
+        RETENTION_DM_DISPATCH_DAYS,
+    ),
+    (
+        'dm_preferences',
+        'DELETE FROM dm_preferences WHERE stopped_at IS NULL AND left_at < NOW() - make_interval(days => $1)',
+        RETENTION_DM_FORMER_DAYS,
     ),
     (
         'massunban_job_items',
@@ -104,6 +131,10 @@ GUILD_PURGE_STATEMENTS: tuple[str, ...] = (
     'DELETE FROM honeypot_events WHERE guild_id = $1',
     'DELETE FROM honeypots WHERE guild_id = $1',
     'DELETE FROM honeypot_logging_config WHERE guild_id = $1',
+    # A missing preference defaults to on. Keep stops even if the bot later rejoins.
+    'DELETE FROM dm_preferences WHERE guild_id = $1 AND stopped_at IS NULL',
+    'DELETE FROM dm_campaigns WHERE guild_id = $1',  # cascades to recipients
+    'DELETE FROM dm_dispatch_log WHERE guild_id = $1',
     'DELETE FROM massunban_jobs WHERE guild_id = $1',
     'DELETE FROM feed_subscriptions WHERE guild_id = $1',
     'DELETE FROM mentorship_notification_preferences WHERE guild_id = $1',

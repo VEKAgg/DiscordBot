@@ -48,6 +48,11 @@ AUDIT_ACTIONS = (
     'dashboard_feed_saved',
     'dashboard_feed_updated',
     'dashboard_feed_removed',
+    'dashboard_dm_campaign_create',
+    'dashboard_dm_campaign_confirm',
+    'dashboard_dm_campaign_pause',
+    'dashboard_dm_campaign_resume',
+    'dashboard_dm_campaign_cancel',
 )
 
 
@@ -133,6 +138,8 @@ def _audit_entry(row) -> dict:
     summary = details.get('reason') or details.get('field') or ''
     if details.get('job_id') is not None:
         summary = f'job #{details["job_id"]}'
+    if details.get('campaign_id') is not None:
+        summary = f'campaign #{details["campaign_id"]}'
     if row['action'] in (
         'dashboard_settings_changed',
         'dashboard_modules_changed',

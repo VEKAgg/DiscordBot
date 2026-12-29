@@ -14,6 +14,7 @@ from src.api.config import settings
 from src.api.discord_client import discord_client
 from src.api.errors import error_response, install_error_handlers
 from src.api.routes import (
+    dm_announcements,
     feeds,
     guilds,
     health,
@@ -141,6 +142,7 @@ def create_app() -> FastAPI:
         honeypots.router,
         stats.router,
         feeds.router,
+        dm_announcements.router,
     ):
         app.include_router(router, prefix='/v1')
     return app

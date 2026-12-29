@@ -36,6 +36,7 @@ EXTENSIONS = [
     'src.cogs.admin.notifications',
     'src.cogs.admin.honeypot',
     'src.cogs.admin.massunban',
+    'src.cogs.admin.dm_announcements',
     'src.cogs.admin.maintenance',
     'src.cogs.admin.api_bridge',
     'src.cogs.admin.setup',
@@ -201,6 +202,15 @@ def register_cache_handlers(bot: commands.Bot) -> None:
                 _cog_call('MassUnban', 'handle_dashboard_job', int(ident)) if ident.isdigit() else None
             ),
             reset=lambda: _cog_call('MassUnban', 'process_dashboard_jobs'),
+        ),
+    )
+    cache_listener.register(
+        'dm_campaign',
+        CacheHandler(
+            on_notify=lambda ident: (
+                _cog_call('DMAnnouncements', 'handle_campaign', int(ident)) if ident.isdigit() else None
+            ),
+            reset=lambda: _cog_call('DMAnnouncements', 'process_requests'),
         ),
     )
 

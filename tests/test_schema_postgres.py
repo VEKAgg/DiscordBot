@@ -1437,6 +1437,54 @@ async def test_privacy_export_runs_on_postgres(migrated_db):
 
 
 @pytest.mark.asyncio(loop_scope='module')
+async def test_dm_retention_and_export_on_postgres(migrated_db):
+    from src.cogs.admin.maintenance import RETENTION_RULES
+    from src.services.privacy_service import export_member_data
+
+    guild, member = 987004, 987005
+    campaigns = {}
+    for status, age in [('cancelled', 31), ('failed', 401), ('completed', 29), ('running', None)]:
+        cid = await migrated_db.fetchval(
+            """INSERT INTO dm_campaigns (guild_id, created_by, source, audience, title, body, status, completed_at)
+               VALUES ($1, $2, 'discord', 'members', 'test', 'test', $3, NOW() - make_interval(days => $4))
+               RETURNING id""",
+            guild,
+            member,
+            status,
+            age,
+        )
+        campaigns[status] = cid
+        await migrated_db.execute(
+            'INSERT INTO dm_campaign_recipients (campaign_id, user_id) VALUES ($1, $2)', cid, member
+        )
+    await migrated_db.execute(
+        """INSERT INTO dm_dispatch_log (guild_id, user_id, attempted_at)
+           VALUES ($1, $2, NOW() - INTERVAL '49 hours'), ($1, $2, NOW() - INTERVAL '47 hours')""",
+        guild,
+        member,
+    )
+    await migrated_db.execute(
+        """INSERT INTO dm_preferences (guild_id, user_id, left_at, stopped_at)
+           VALUES ($1, $2, NOW() - INTERVAL '91 days', NULL), ($1, $3, NULL, NULL),
+                  (0, $2, NOW() - INTERVAL '91 days', NOW()), ($1 + 10, $2, NOW() - INTERVAL '91 days', NOW())""",
+        guild,
+        member,
+        member + 1,
+    )
+    before = await export_member_data(member, database=migrated_db)
+    assert len(before['dm_preferences']) == 3
+    assert len(before['dm_dispatch_log']) == 2
+    for label, sql, days in RETENTION_RULES:
+        if label.startswith('dm_'):
+            await migrated_db.execute(sql, days)
+    after = await export_member_data(member, database=migrated_db)
+    assert {r['guild_id'] for r in after['dm_preferences']} == {0, guild + 10}
+    assert len(after['dm_dispatch_log']) == 1
+    assert {r['status'] for r in after['dm_campaigns']} == {'completed', 'cancelled', 'running'}
+    assert {r['campaign_id'] for r in after['dm_campaign_recipients']} == {campaigns['completed'], campaigns['running']}
+
+
+@pytest.mark.asyncio(loop_scope='module')
 async def test_departed_guild_purge_runs_on_postgres(migrated_db, monkeypatch):
     from src.cogs.admin import maintenance
 
@@ -1449,7 +1497,25 @@ async def test_departed_guild_purge_runs_on_postgres(migrated_db, monkeypatch):
     await migrated_db.execute(
         "INSERT INTO bot_guild_departures VALUES ($1, NOW() - INTERVAL '31 days'), ($2, NOW())", gone, kept
     )
+    for gid in (gone, kept):
+        await migrated_db.execute(
+            'INSERT INTO dm_preferences (guild_id, user_id, stopped_at) VALUES ($1, 1, NULL), ($1, 2, NOW())', gid
+        )
+        await migrated_db.execute('INSERT INTO dm_dispatch_log (guild_id, user_id) VALUES ($1, 1)', gid)
+        await migrated_db.execute(
+            """WITH c AS (
+                   INSERT INTO dm_campaigns (guild_id, source, audience, title, body)
+                   VALUES ($1, 'discord', 'members', 'test', 'test') RETURNING id
+               ) INSERT INTO dm_campaign_recipients (campaign_id, user_id) SELECT id, 1 FROM c""",
+            gid,
+        )
     assert await maintenance.purge_departed_guilds(set()) == {str(gone): 'purged'}
+    preferences = await migrated_db.fetch('SELECT user_id FROM dm_preferences WHERE guild_id = $1', gone)
+    assert [r['user_id'] for r in preferences] == [2]
+    for table in ('dm_dispatch_log', 'dm_campaigns'):
+        rows = await migrated_db.fetch(f'SELECT guild_id FROM {table} WHERE guild_id IN ($1, $2)', gone, kept)
+        assert [r['guild_id'] for r in rows] == [kept]
+    assert await migrated_db.fetchval('SELECT COUNT(*) FROM dm_campaign_recipients WHERE user_id = 1') == 1
     left = await migrated_db.fetch("SELECT guild_id FROM audit_logs WHERE action = 'purge_test'")
     assert [r['guild_id'] for r in left] == [str(kept)]
 
